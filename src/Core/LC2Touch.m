@@ -253,6 +253,7 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
 @property (nonatomic, assign) LC2HIDClientRef hidClient;
 @property (nonatomic, assign) LC2BKSSetDigitizerFn bksSetInfo;
 @property (nonatomic, assign) NSUInteger synthFailCount;
+@property (nonatomic, assign) NSUInteger diagCount;
 @end
 
 @implementation LC2Touch
@@ -374,6 +375,13 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
     UIView *v = [self resolveHitViewAt:p window:&w];
     if (!w || !v) return NO;
 
+    if (self.diagCount < 5) {
+        self.diagCount++;
+        LC2Logf(@"[touch] #%lu begin(%.0f,%.0f) win=%@ hit=%@",
+                (unsigned long)self.diagCount, p.x, p.y,
+                NSStringFromClass(w.class), NSStringFromClass(v.class));
+    }
+
     UITouch *touch = LC2CreateTouch(w, v, p, self.nextIdentifier++);
     if (!touch) return NO;
 
@@ -427,17 +435,30 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
     }
 
     // 路径 2：直接把触摸回调发给命中视图（合成事件在部分系统上 sendEvent 不可靠）。
-    @try {
-        switch (phase) {
-            case UITouchPhaseBegan:     [view touchesBegan:touches withEvent:event]; break;
-            case UITouchPhaseMoved:     [view touchesMoved:touches withEvent:event]; break;
-            case UITouchPhaseEnded:     [view touchesEnded:touches withEvent:event]; break;
-            case UITouchPhaseCancelled: [view touchesCancelled:touches withEvent:event]; break;
-            default: break;
+    // 但 UIControl（按钮等）由 sendEvent 的 touch-tracking 可靠处理，再直接发会双触发，
+    // 因此事件构造成功且命中链上有控件时跳过直接投递；事件构造失败则始终直接投递兜底。
+    UIControl *control = [self nearestControlInView:view];
+    BOOL shouldDeliverDirect = (event == nil) || (control == nil);
+    if (shouldDeliverDirect) {
+        @try {
+            switch (phase) {
+                case UITouchPhaseBegan:     [view touchesBegan:touches withEvent:event]; break;
+                case UITouchPhaseMoved:     [view touchesMoved:touches withEvent:event]; break;
+                case UITouchPhaseEnded:     [view touchesEnded:touches withEvent:event]; break;
+                case UITouchPhaseCancelled: [view touchesCancelled:touches withEvent:event]; break;
+                default: break;
+            }
+        } @catch (__unused NSException *e) {
+            LC2Logf(@"[touch] 直接 touches 回调异常：%@", e);
         }
-    } @catch (__unused NSException *e) {
-        LC2Logf(@"[touch] 直接 touches 回调异常：%@", e);
     }
+}
+
+- (UIControl *)nearestControlInView:(UIView *)view {
+    for (UIView *cur = view; cur; cur = cur.superview) {
+        if ([cur isKindOfClass:[UIControl class]]) return (UIControl *)cur;
+    }
+    return nil;
 }
 
 #pragma mark - HID 引擎（备选）
