@@ -23,7 +23,10 @@
 
 #pragma mark - 引擎持久化
 
+NSNotificationName const LC2TouchVisualNotification = @"LC2TouchVisualNotification";
+NSString *const LC2TouchPointKey = @"LC2TouchPointKey";
 static NSString *const kLC2TouchEngineKey = @"LC2.touchEngine";
+static NSString *const kLC2TrailEnabledKey = @"LC2.touchTrailEnabled";
 
 #pragma mark - UITouch 合成所需的私有结构
 
@@ -273,6 +276,15 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
     [NSUserDefaults.standardUserDefaults setInteger:engine forKey:kLC2TouchEngineKey];
 }
 
++ (BOOL)trailEnabled {
+    NSNumber *v = [NSUserDefaults.standardUserDefaults objectForKey:kLC2TrailEnabledKey];
+    // 未设置时默认开启（该功能用于让用户看到点击位置）。
+    return v ? v.boolValue : YES;
+}
++ (void)setTrailEnabled:(BOOL)on {
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kLC2TrailEnabledKey];
+}
+
 - (LC2TouchEngine)engine { return [LC2Touch savedEngine]; }
 - (void)setEngine:(LC2TouchEngine)engine { [LC2Touch saveEngine:engine]; }
 
@@ -303,6 +315,12 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
 #pragma mark - 对外原语（按引擎分发）
 
 - (void)tapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
+    // 统一的“发生了一次点击”可视化事件（坐标为目标窗口 point），与具体引擎/成败无关，
+    // 这样即使触摸未被游戏接收，也能在屏幕上看到脚本实际尝试点击的位置。
+    [NSNotificationCenter.defaultCenter postNotificationName:LC2TouchVisualNotification
+                                                        object:nil
+                                                      userInfo:@{LC2TouchPointKey: [NSValue valueWithCGPoint:point]}];
+
     if (self.engine == LC2TouchEngineHID) {
         [self hidTapAt:point holdMs:holdMs];
         return;

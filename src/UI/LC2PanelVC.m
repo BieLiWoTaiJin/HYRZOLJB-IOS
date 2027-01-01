@@ -109,6 +109,7 @@
 @property (nonatomic, strong) UISegmentedControl *loopSeg;
 @property (nonatomic, strong) UITextField *loopCountField;
 @property (nonatomic, strong) UITextField *intervalField;
+@property (nonatomic, strong) UIView *trailRow;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @end
@@ -236,6 +237,36 @@
     intervalRow.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:intervalRow];
 
+    // 触摸轨迹开关行（自定义左标签 + 右开关，避免 UISwitch 被左右约束拉伸）。
+    UIView *trailRow = [[UIView alloc] init];
+    trailRow.backgroundColor = [LC2UI rowColor];
+    trailRow.layer.cornerRadius = 10;
+    trailRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:trailRow];
+    self.trailRow = trailRow;
+
+    UILabel *trailLabel = [LC2UI label:@"触摸轨迹" size:13 color:[LC2UI textColor]];
+    [trailRow addSubview:trailLabel];
+
+    UISwitch *trailSwitch = [[UISwitch alloc] init];
+    trailSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    trailSwitch.on = [LC2Touch trailEnabled];
+    trailSwitch.onTintColor = [LC2UI accentColor];
+    trailSwitch.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    [trailSwitch addTarget:self action:@selector(onTrailToggle:) forControlEvents:UIControlEventValueChanged];
+    [trailRow addSubview:trailSwitch];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [trailLabel.leadingAnchor constraintEqualToAnchor:trailRow.leadingAnchor constant:12],
+        [trailLabel.centerYAnchor constraintEqualToAnchor:trailRow.centerYAnchor],
+        [trailSwitch.trailingAnchor constraintEqualToAnchor:trailRow.trailingAnchor constant:-10],
+        [trailSwitch.centerYAnchor constraintEqualToAnchor:trailRow.centerYAnchor],
+        [trailRow.topAnchor constraintEqualToAnchor:intervalRow.bottomAnchor constant:6],
+        [trailRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:10],
+        [trailRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-10],
+        [trailRow.heightAnchor constraintEqualToConstant:36],
+    ]];
+
     [NSLayoutConstraint activateConstraints:@[
         [self.startButton.topAnchor constraintEqualToAnchor:self.dragBar.bottomAnchor constant:6],
         [self.startButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:10],
@@ -300,6 +331,11 @@
     [LC2Store.shared save];
 }
 
+- (void)onTrailToggle:(UISwitch *)sw {
+    [LC2Touch setTrailEnabled:sw.on];
+    LC2Logf(@"触摸轨迹显示：%@", sw.on ? @"开启" : @"关闭");
+}
+
 #pragma mark - 列表
 
 - (void)buildTable {
@@ -320,7 +356,7 @@
     self.tableView.backgroundView = self.emptyLabel;
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.intervalField.superview.bottomAnchor constant:4],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.trailRow.bottomAnchor constant:4],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];

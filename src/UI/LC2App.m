@@ -10,6 +10,79 @@
 #import "LC2FloatBall.h"
 #import "LC2PanelVC.h"
 #import "LC2UI.h"
+#import "LC2Touch.h"
+
+#pragma mark - 点击轨迹涟漪（圆环扩散 + 中心点 + 坐标）
+
+@interface LC2RippleView : UIView
++ (void)showAt:(CGPoint)center inView:(UIView *)host text:(NSString *)text;
+@end
+
+@implementation LC2RippleView
+
++ (void)showAt:(CGPoint)center inView:(UIView *)host text:(NSString *)text {
+    const CGFloat kSize = 46;
+    LC2RippleView *r = [[LC2RippleView alloc] initWithFrame:CGRectMake(0, 0, kSize, kSize)];
+    r.center = center;
+    r.backgroundColor = UIColor.clearColor;
+    r.userInteractionEnabled = NO;
+
+    UIView *ring = [[UIView alloc] initWithFrame:r.bounds];
+    ring.backgroundColor = UIColor.clearColor;
+    ring.layer.borderColor = LC2UI.accentColor.CGColor;
+    ring.layer.borderWidth = 2.5;
+    ring.layer.cornerRadius = kSize / 2;
+    ring.alpha = 0.95;
+    ring.transform = CGAffineTransformMakeScale(0.45, 0.45);
+    [r addSubview:ring];
+
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    dot.center = CGPointMake(kSize / 2, kSize / 2);
+    dot.backgroundColor = LC2UI.accentColor;
+    dot.layer.cornerRadius = 5;
+    [r addSubview:dot];
+
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightSemibold];
+    label.textColor = UIColor.whiteColor;
+    label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.layer.cornerRadius = 5;
+    label.layer.masksToBounds = YES;
+    [label sizeToFit];
+    CGFloat lw = label.bounds.size.width + 10;
+    CGFloat lh = label.bounds.size.height + 4;
+    label.frame = CGRectMake((kSize - lw) / 2, -lh - 3, lw, lh);
+    label.alpha = 0;
+    [r addSubview:label];
+
+    [host addSubview:r];
+
+    [UIView animateWithDuration:0.62 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        ring.transform = CGAffineTransformMakeScale(1.55, 1.55);
+        ring.alpha = 0;
+        dot.alpha = 0;
+    } completion:^(__unused BOOL finished) {
+        [r removeFromSuperview];
+    }];
+
+    [UIView animateWithDuration:0.12 animations:^{
+        label.alpha = 1;
+    } completion:^(__unused BOOL finished) {
+        [UIView animateWithDuration:0.4 delay:0.12 options:0 animations:^{
+            label.alpha = 0;
+        } completion:nil];
+    }];
+
+    // 兜底：动画被打断时也确保移除。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [r removeFromSuperview];
+    });
+}
+
+@end
 
 #pragma mark - 穿透根视图：空白区域不拦截触摸，事件落到下层游戏窗口
 
@@ -81,6 +154,10 @@
         [NSNotificationCenter.defaultCenter addObserver:self
                                                selector:@selector(onRunnerState:)
                                                    name:LC2RunnerStateNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(onTouchVisual:)
+                                                   name:LC2TouchVisualNotification
                                                  object:nil];
         [LC2Runner shared].onHitRects = ^(NSArray<NSValue *> *rects) {
             [LC2App.shared showHitRects:rects];
@@ -169,7 +246,7 @@
     CGRect b = root.bounds;
     // 老贝贝式紧凑小窗：固定约 272 宽，高度按屏幕收窄。
     CGFloat w = 272;
-    CGFloat h = MIN(440, b.size.height - 90);
+    CGFloat h = MIN(462, b.size.height - 76);
     if (h < 320) h = b.size.height - 24;
     CGFloat x = (b.size.width - w) / 2;
     CGFloat y = MAX(24, (b.size.height - h) / 2 - 10);
@@ -226,6 +303,44 @@
 - (void)onRunnerState:(NSNotification *)note {
     LC2RunState s = (LC2RunState)[note.userInfo[LC2RunnerStateKey] integerValue];
     [self.ball setRunning:(s == LC2RunStateRunning) stopping:(s == LC2RunStateStopping)];
+}
+
+#pragma mark - 触摸轨迹
+
+- (void)onTouchVisual:(NSNotification *)note {
+    if (![LC2Touch trailEnabled]) return;
+    NSValue *pv = note.userInfo[LC2TouchPointKey];
+    if (!pv) return;
+    CGPoint targetPoint = [pv CGPointValue];
+    // 通知可能来自执行器后台队列，统一回主线程更新 UI。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showTouchRippleAtTargetPoint:targetPoint];
+    });
+}
+
+- (void)showTouchRippleAtTargetPoint:(CGPoint)p {
+    if (!self.hitLayer || !self.overlayWindow) return;
+
+    // 高频连点时限流：同屏涟漪超过 24 个就移除最早的。
+    NSMutableArray<LC2RippleView *> *ripples = [NSMutableArray array];
+    for (UIView *v in self.hitLayer.subviews) {
+        if ([v isKindOfClass:[LC2RippleView class]]) [ripples addObject:v];
+    }
+    while (ripples.count >= 24) {
+        [ripples.firstObject removeFromSuperview];
+        [ripples removeObjectAtIndex:0];
+    }
+
+    UIView *rootView = self.overlayWindow.rootViewController.view;
+    UIWindow *target = [LC2Screen targetWindow];
+    CGPoint windowPoint = p;
+    if (target && target != self.overlayWindow) {
+        windowPoint = [target convertPoint:p toWindow:self.overlayWindow];
+    }
+    // fromView:nil = 从 window 坐标转换到根视图坐标；hitLayer 与根视图同 bounds、原点重合。
+    CGPoint layerPoint = [rootView convertPoint:windowPoint fromView:nil];
+    NSString *text = [NSString stringWithFormat:@"%.0f, %.0f", p.x, p.y];
+    [LC2RippleView showAt:layerPoint inView:self.hitLayer text:text];
 }
 
 - (void)showHitRects:(NSArray<NSValue *> *)rects {

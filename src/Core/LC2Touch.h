@@ -16,6 +16,11 @@ typedef NS_ENUM(NSInteger, LC2TouchEngine) {
     LC2TouchEngineHID   = 1,  // IOHID 数字事件 + _enqueueHIDEvent / 系统客户端
 };
 
+/// 每次触发点击时发送；userInfo[LC2TouchPointKey] 为目标窗口坐标的 NSValue(CGPoint)。
+/// 可能在后台线程发送，监听方更新 UI 需切主线程。
+FOUNDATION_EXPORT NSNotificationName const LC2TouchVisualNotification;
+FOUNDATION_EXPORT NSString *const LC2TouchPointKey;
+
 @interface LC2Touch : NSObject
 
 + (instancetype)shared;
@@ -24,6 +29,10 @@ typedef NS_ENUM(NSInteger, LC2TouchEngine) {
 @property (nonatomic, assign) LC2TouchEngine engine;
 + (LC2TouchEngine)savedEngine;
 + (void)saveEngine:(LC2TouchEngine)engine;
+
+/// 触摸轨迹（点击位置涟漪 + 坐标）显示开关，默认开启。
++ (BOOL)trailEnabled;
++ (void)setTrailEnabled:(BOOL)on;
 
 /// 在指定窗口坐标点击一次（按下保持 holdMs 后抬起）。可在后台线程调用。
 - (void)tapAt:(CGPoint)point holdMs:(NSInteger)holdMs;
