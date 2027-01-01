@@ -49,6 +49,11 @@ static NSString *const kLC2BallPosY = @"LC2.ball.y";
     return self;
 }
 
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.cornerRadius = self.bounds.size.width / 2.0;
+}
+
 - (void)handleTap {
     if (self.onTap) self.onTap();
 }

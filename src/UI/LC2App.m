@@ -133,9 +133,16 @@
     window.hidden = NO;
     self.overlayWindow = window;
 
-    self.ball = [[LC2FloatBall alloc] initWithFrame:CGRectMake(0, 0, 56, 56)];
+    self.ball = [[LC2FloatBall alloc] initWithFrame:CGRectMake(0, 0, 50, 50)];
     __weak typeof(self) weakSelf = self;
-    self.ball.onTap = ^{ [weakSelf togglePanel]; };
+    self.ball.onTap = ^{
+        // 运行中点球=停止；空闲点球=打开/收起面板。
+        if (LC2Runner.shared.state == LC2RunStateRunning) {
+            [LC2Runner.shared stop];
+        } else {
+            [weakSelf togglePanel];
+        }
+    };
     [root.view addSubview:self.ball];
     [self.ball restorePositionInBounds:root.view.bounds];
 
@@ -160,10 +167,13 @@
 - (CGRect)panelFrame {
     UIView *root = self.overlayWindow.rootViewController.view;
     CGRect b = root.bounds;
-    CGFloat w = MIN(360, b.size.width - 24);
-    CGFloat h = MIN(620, b.size.height - 48);
-    if (h < 360) h = b.size.height - 16;
-    return CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
+    // 老贝贝式紧凑小窗：固定约 272 宽，高度按屏幕收窄。
+    CGFloat w = 272;
+    CGFloat h = MIN(440, b.size.height - 90);
+    if (h < 320) h = b.size.height - 24;
+    CGFloat x = (b.size.width - w) / 2;
+    CGFloat y = MAX(24, (b.size.height - h) / 2 - 10);
+    return CGRectMake(x, y, w, h);
 }
 
 - (void)showPanel {
@@ -206,7 +216,8 @@
 }
 
 - (void)layoutContent {
-    if (self.panelVC) self.panelVC.view.frame = [self panelFrame];
+    // 面板 frame 仅在首次展示时设定；这里不强制重设，以免覆盖用户拖动后的位置，
+    // 旋转适配交给面板的 flexible-margin autoresizing。
     self.hitLayer.frame = self.overlayWindow.rootViewController.view.bounds;
 }
 

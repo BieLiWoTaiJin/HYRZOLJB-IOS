@@ -1,6 +1,15 @@
 //
 //  LC2Touch.m
 //
+//  双引擎触摸合成：
+//   - UIKit（默认）：直接构造 UITouch / UITouchesEvent，经目标窗口 sendEvent: 投递，
+//     并对命中视图直接调用 touchesBegan/Moved/Ended 作为兜底（合成事件在部分系统上
+//     仅靠 sendEvent: 不能可靠到达游戏视图）。
+//   - HID（备选）：IOHID 数字事件 + BKSHIDEventSetDigitizerInfo + _enqueueHIDEvent。
+//
+//  UITouch 的私有 ivar 名称与 UITouchesEvent 的 _initWithEvent:touches: GSEvent 内存
+//  布局来自对公开同类实现（TouchSynth / iGameGod 元数据）所揭示的系统私有结构的独立重写。
+//
 
 #import "LC2Touch.h"
 #import "LC2Screen.h"
@@ -9,61 +18,241 @@
 #import <math.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
-#pragma mark - 私有 IOKit / BackBoard 符号声明（不依赖私有头文件）
+#pragma mark - 引擎持久化
 
-typedef const struct __IOHIDEvent *LC2IOHIDEventRef;
-typedef struct __IOHIDEventSystemClient *LC2IOHIDEventSystemClientRef;
+static NSString *const kLC2TouchEngineKey = @"LC2.touchEngine";
 
-extern LC2IOHIDEventRef IOHIDEventCreateDigitizerEvent(
-    CFAllocatorRef allocator, uint64_t timeStamp,
-    uint32_t transducerType, uint32_t index, uint32_t identity,
-    uint32_t eventMask, uint32_t buttonMask,
-    float x, float y, float z, float tipPressure, float twist,
-    uint32_t range, uint32_t touch, uint32_t options);
+#pragma mark - UITouch 合成所需的私有结构
 
-extern LC2IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(
-    CFAllocatorRef allocator, uint64_t timeStamp,
-    uint32_t index, uint32_t identity, uint32_t eventMask,
-    float x, float y, float z, float tipPressure, float twist,
-    boolean_t range, boolean_t touch, uint32_t options);
-
-extern void IOHIDEventAppendEvent(LC2IOHIDEventRef parent,
-                                  LC2IOHIDEventRef child, uint32_t options);
-extern void IOHIDEventSetSenderID(LC2IOHIDEventRef event, uint64_t senderID);
-
-extern LC2IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
-extern void IOHIDEventSystemClientScheduleWithRunLoop(
-    LC2IOHIDEventSystemClientRef client, CFRunLoopRef runLoop, CFStringRef mode);
-extern void IOHIDEventSystemClientDispatchEvent(
-    LC2IOHIDEventSystemClientRef client, LC2IOHIDEventRef event);
-
-// 数字转换器类型 / 事件掩码（与 IOHIDEventTypes.h 中的值一致）。
-static const uint32_t kLC2TransducerHand = 3;
-static const uint32_t kLC2MaskRange    = 1 << 0;
-static const uint32_t kLC2MaskTouch    = 1 << 1;
-static const uint32_t kLC2MaskPosition = 1 << 2;
-static const uint32_t kLC2MaskIdentity = 1 << 3;
-
-// 公开实现多年使用的占位 SenderID；内核在 UIKit enqueue 路径不校验它。
-static const uint64_t kLC2SenderID = 0xDEFACEDBEEFFECE5ULL;
-
-@interface UIApplication (LC2PrivateHID)
-- (void)_enqueueHIDEvent:(LC2IOHIDEventRef)event;
+// 与 UIKit 读取的 GSEvent 代理内存布局一致（64 位：isa 占 8 字节后开始）。
+@interface LC2GSEventProxy : NSObject {
+@public
+    unsigned int flags;
+    unsigned int type;
+    unsigned int ignored1;
+    float x1, y1, x2, y2;
+    unsigned int ignored2[10];
+    unsigned int ignored3[7];
+    float sizeX, sizeY, x3, y3;
+    unsigned int ignored4[3];
+}
+@end
+@implementation LC2GSEventProxy
 @end
 
-@interface UIWindow (LC2PrivateContext)
+static const unsigned int kLC2GSEventTypeHand        = 3001; // 0xBB9
+static const unsigned int kLC2GSFlagsTouchActive    = 0x3010180;
+static const unsigned int kLC2GSFlagsTouchFinished  = 0x1010180;
+static const unsigned short kLC2TouchFlagFirstForView = 1 << 0;
+static const unsigned short kLC2TouchFlagIsTap        = 1 << 1;
+
+// 关联对象 key（同时作为 hook getter 的兜底存储）。
+static char kLC2AssocWindowKey;
+static char kLC2AssocViewKey;
+
+static id (*lc2_orig_touchWindow)(id, SEL);
+static id (*lc2_orig_touchView)(id, SEL);
+
+static id lc2_hook_touchWindow(UITouch *self, SEL _cmd) {
+    id w = lc2_orig_touchWindow(self, _cmd);
+    return w ?: objc_getAssociatedObject(self, &kLC2AssocWindowKey);
+}
+static id lc2_hook_touchView(UITouch *self, SEL _cmd) {
+    id v = lc2_orig_touchView(self, _cmd);
+    return v ?: objc_getAssociatedObject(self, &kLC2AssocViewKey);
+}
+
+static void LC2InstallTouchGetterHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method mw = class_getInstanceMethod([UITouch class], @selector(window));
+        if (mw) {
+            lc2_orig_touchWindow = (id (*)(id, SEL))method_getImplementation(mw);
+            method_setImplementation(mw, (IMP)lc2_hook_touchWindow);
+        }
+        Method mv = class_getInstanceMethod([UITouch class], @selector(view));
+        if (mv) {
+            lc2_orig_touchView = (id (*)(id, SEL))method_getImplementation(mv);
+            method_setImplementation(mv, (IMP)lc2_hook_touchView);
+        }
+    });
+}
+
+static void *LC2IvarPointer(id object, const char *name) {
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NULL;
+    return (char *)(__bridge void *)object + ivar_getOffset(ivar);
+}
+
+static BOOL LC2WriteIntegerIvar(id object, const char *name, long long value) {
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NO;
+    void *p = (char *)(__bridge void *)object + ivar_getOffset(ivar);
+    const char *t = ivar_getTypeEncoding(ivar);
+    switch (t[0]) {
+        case 'q': case 'Q': case 'l': case 'L': *(long long *)p = value; return YES;
+        case 'i': case 'I':                     *(int *)p = (int)value; return YES;
+        case 's': case 'S':                     *(short *)p = (short)value; return YES;
+        case 'B':                               *(BOOL *)p = (BOOL)value; return YES;
+        default: return NO;
+    }
+}
+
+static NSTimeInterval LC2Uptime(void) {
+    return [NSProcessInfo processInfo].systemUptime;
+}
+
+// 依次尝试 公开 setter / _setter / 直接 ivar / KVC，确保 window/view 写回。
+static void LC2SetTouchObject(UITouch *touch, id value, NSString *key, const char *ivarName) {
+    Ivar ivar = class_getInstanceVariable([UITouch class], ivarName);
+    if (ivar && object_getIvar(touch, ivar) == value) return;
+
+    NSString *cap = key.capitalizedString;
+    SEL setSel = NSSelectorFromString([NSString stringWithFormat:@"set%@:", cap]);
+    if ([touch respondsToSelector:setSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(touch, setSel, value);
+    }
+    if (ivar && object_getIvar(touch, ivar) == value) return;
+
+    SEL underSetSel = NSSelectorFromString([NSString stringWithFormat:@"_set%@:", cap]);
+    if ([touch respondsToSelector:underSetSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(touch, underSetSel, value);
+    }
+    if (ivar && object_getIvar(touch, ivar) == value) return;
+
+    if (ivar) object_setIvar(touch, ivar, value);
+    @try { [touch setValue:value forKey:key]; } @catch (__unused NSException *e) {}
+}
+
+static UITouch *LC2CreateTouch(UIWindow *window, UIView *view, CGPoint p, NSInteger identifier) {
+    UITouch *touch = [[UITouch alloc] init];
+    if (!touch) return nil;
+
+    CGPoint *loc = (CGPoint *)LC2IvarPointer(touch, "_locationInWindow");
+    CGPoint *prev = (CGPoint *)LC2IvarPointer(touch, "_previousLocationInWindow");
+    unsigned short *flags = (unsigned short *)LC2IvarPointer(touch, "_touchFlags");
+    NSTimeInterval *ts = (NSTimeInterval *)LC2IvarPointer(touch, "_timestamp");
+    if (!loc || !prev || !flags || !ts) {
+        LC2Logf(@"[touch] UITouch ivar 布局不匹配，UIKit 引擎不可用");
+        return nil;
+    }
+
+    if (!LC2WriteIntegerIvar(touch, "_tapCount", 1)) return nil;
+    LC2WriteIntegerIvar(touch, "_phase", UITouchPhaseBegan);
+    LC2WriteIntegerIvar(touch, "_touchIdentifier", identifier);
+
+    *loc = p;
+    *prev = p;
+    *flags |= (kLC2TouchFlagFirstForView | kLC2TouchFlagIsTap);
+    *ts = LC2Uptime();
+
+    LC2SetTouchObject(touch, window, @"window", "_window");
+    LC2SetTouchObject(touch, view, @"view", "_view");
+    // hook getter 的兜底关联对象（强引用，保证触摸生命周期内 window/view 存活）。
+    objc_setAssociatedObject(touch, &kLC2AssocWindowKey, window, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(touch, &kLC2AssocViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return touch;
+}
+
+static void LC2TouchUpdate(UITouch *touch, CGPoint p, UITouchPhase phase, BOOL isTap) {
+    CGPoint *loc = (CGPoint *)LC2IvarPointer(touch, "_locationInWindow");
+    CGPoint *prev = (CGPoint *)LC2IvarPointer(touch, "_previousLocationInWindow");
+    NSTimeInterval *ts = (NSTimeInterval *)LC2IvarPointer(touch, "_timestamp");
+    unsigned short *flags = (unsigned short *)LC2IvarPointer(touch, "_touchFlags");
+    if (loc && prev) {
+        *prev = *loc;
+        *loc = p;
+    }
+    if (ts) *ts = LC2Uptime();
+    LC2WriteIntegerIvar(touch, "_phase", phase);
+    if (flags) {
+        if (isTap) *flags |= kLC2TouchFlagIsTap;
+        else *flags &= ~kLC2TouchFlagIsTap;
+    }
+}
+
+static UIEvent *LC2CreateEvent(UITouch *touch, BOOL finished) {
+    Class eventClass = objc_getClass("UITouchesEvent") ?: [UIEvent class];
+    SEL initSel = NSSelectorFromString(@"_initWithEvent:touches:");
+    if (!class_respondsToSelector(eventClass, initSel)) return nil;
+
+    CGPoint location = [touch locationInView:touch.window];
+    CGPoint previous = [touch previousLocationInView:touch.window];
+
+    LC2GSEventProxy *proxy = [[LC2GSEventProxy alloc] init];
+    proxy->x1 = (float)location.x;
+    proxy->y1 = (float)location.y;
+    proxy->x2 = (float)previous.x;
+    proxy->y2 = (float)previous.y;
+    proxy->x3 = (float)location.x;
+    proxy->y3 = (float)location.y;
+    proxy->sizeX = 1.0f;
+    proxy->sizeY = 1.0f;
+    proxy->type = kLC2GSEventTypeHand;
+    proxy->flags = finished ? kLC2GSFlagsTouchFinished : kLC2GSFlagsTouchActive;
+
+    // init 族方法：标注 consumed self / retained 返回，ARC 才能正确平衡引用计数。
+    typedef UIEvent *(*LC2EventInitFn)(__attribute__((ns_consumed)) id, SEL, id, id)
+        __attribute__((ns_returns_retained));
+    UIEvent *event = nil;
+    @try {
+        event = ((LC2EventInitFn)objc_msgSend)(
+            [eventClass alloc], initSel, proxy, [NSSet setWithObject:touch]);
+    } @catch (__unused NSException *e) {
+        LC2Logf(@"[touch] _initWithEvent:touches: 异常：%@", e);
+        return nil;
+    }
+    NSTimeInterval *ets = (NSTimeInterval *)LC2IvarPointer(event, "_timestamp");
+    if (ets) *ets = LC2Uptime();
+    return event;
+}
+
+#pragma mark - HID 引擎私有声明
+
+typedef const struct __IOHIDEvent *LC2HIDEventRef;
+typedef struct __IOHIDEventSystemClient *LC2HIDClientRef;
+
+extern LC2HIDEventRef IOHIDEventCreateDigitizerEvent(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    float, float, float, float, float, uint32_t, uint32_t, uint32_t);
+extern LC2HIDEventRef IOHIDEventCreateDigitizerFingerEvent(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    float, float, float, float, float, boolean_t, boolean_t, uint32_t);
+extern void IOHIDEventAppendEvent(LC2HIDEventRef, LC2HIDEventRef, uint32_t);
+extern void IOHIDEventSetSenderID(LC2HIDEventRef, uint64_t);
+extern LC2HIDClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
+extern void IOHIDEventSystemClientScheduleWithRunLoop(LC2HIDClientRef, CFRunLoopRef, CFStringRef);
+extern void IOHIDEventSystemClientDispatchEvent(LC2HIDClientRef, LC2HIDEventRef);
+
+static const uint32_t kLC2HIDTransducerHand = 3;
+static const uint32_t kLC2HIDMaskRange    = 1 << 0;
+static const uint32_t kLC2HIDMaskTouch    = 1 << 1;
+static const uint32_t kLC2HIDMaskPosition = 1 << 2;
+static const uint32_t kLC2HIDMaskIdentity = 1 << 3;
+static const uint64_t kLC2HIDSenderID = 0xDEFACEDBEEFFECE5ULL;
+
+@interface UIApplication (LC2HIDPrivate)
+- (void)_enqueueHIDEvent:(LC2HIDEventRef)event;
+@end
+@interface UIWindow (LC2ContextPrivate)
 - (unsigned int)_contextId;
 @end
+typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
+                                    CFStringRef, CFTimeInterval, float);
 
-typedef void (*LC2BKSHIDSetDigitizerInfoFn)(
-    LC2IOHIDEventRef event, uint32_t contextID,
-    uint8_t a, uint8_t b, CFStringRef displayPath,
-    CFTimeInterval interval, float density);
+#pragma mark - LC2Touch
 
 @interface LC2Touch ()
-@property (nonatomic, assign) LC2IOHIDEventSystemClientRef hidClient;
-@property (nonatomic, assign) LC2BKSHIDSetDigitizerInfoFn bksSetInfo;
+@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic, weak) UIWindow *activeWindow;
+@property (nonatomic, weak) UIView *activeView;
+@property (nonatomic, assign) NSInteger nextIdentifier;
+@property (nonatomic, assign) LC2HIDClientRef hidClient;
+@property (nonatomic, assign) LC2BKSSetDigitizerFn bksSetInfo;
+@property (nonatomic, assign) NSUInteger synthFailCount;
 @end
 
 @implementation LC2Touch
@@ -75,119 +264,241 @@ typedef void (*LC2BKSHIDSetDigitizerInfoFn)(
     return s;
 }
 
++ (LC2TouchEngine)savedEngine {
+    NSInteger v = [NSUserDefaults.standardUserDefaults integerForKey:kLC2TouchEngineKey];
+    return (v == LC2TouchEngineHID) ? LC2TouchEngineHID : LC2TouchEngineUIKit;
+}
++ (void)saveEngine:(LC2TouchEngine)engine {
+    [NSUserDefaults.standardUserDefaults setInteger:engine forKey:kLC2TouchEngineKey];
+}
+
+- (LC2TouchEngine)engine { return [LC2Touch savedEngine]; }
+- (void)setEngine:(LC2TouchEngine)engine { [LC2Touch saveEngine:engine]; }
+
 - (instancetype)init {
     if ((self = [super init])) {
-        // BackBoardServices 仅用于把事件绑定到目标窗口 context；缺失也不影响 enqueue。
-        void *handle = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
-                              RTLD_NOW | RTLD_LOCAL);
-        if (handle) {
-            _bksSetInfo = (LC2BKSHIDSetDigitizerInfoFn)dlsym(handle, "BKSHIDEventSetDigitizerInfo");
-        }
+        _nextIdentifier = (1 << 20);
+        void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+                         RTLD_NOW | RTLD_LOCAL);
+        if (h) _bksSetInfo = (LC2BKSSetDigitizerFn)dlsym(h, "BKSHIDEventSetDigitizerInfo");
     }
     return self;
 }
 
-- (void)setupClientIfNeeded {
+- (NSString *)diagnostics {
+    UIWindow *w = [LC2Screen targetWindow];
+    return [NSString stringWithFormat:@"engine=%@ targetWindow=%@ contextId=%u synthFail=%lu",
+            self.engine == LC2TouchEngineHID ? @"HID" : @"UIKit",
+            NSStringFromClass(w.class) ?: @"nil",
+            w && [w respondsToSelector:@selector(_contextId)] ? [w _contextId] : 0,
+            (unsigned long)self.synthFailCount];
+}
+
+- (void)onMain:(void (^)(void))block {
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+#pragma mark - 对外原语（按引擎分发）
+
+- (void)tapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
+    if (self.engine == LC2TouchEngineHID) {
+        [self hidTapAt:point holdMs:holdMs];
+        return;
+    }
+    // UIKit 合成；若连续构造失败则自动回退 HID，保证至少有一条路径尝试。
+    BOOL ok = [self synthTapAt:point holdMs:holdMs];
+    if (!ok) {
+        self.synthFailCount++;
+        if (self.synthFailCount <= 3 || self.synthFailCount % 20 == 0) {
+            LC2Logf(@"[touch] UIKit 合成失败，本次回退 HID（第%lu次）", (unsigned long)self.synthFailCount);
+        }
+        [self hidTapAt:point holdMs:holdMs];
+    } else {
+        self.synthFailCount = 0;
+    }
+}
+
+- (void)touchDown:(CGPoint)point {
+    if (self.engine == LC2TouchEngineHID) { [self hidPhase:0 point:point]; return; }
+    [self onMain:^{ [self synthBeginAt:point]; }];
+}
+- (void)touchMove:(CGPoint)point {
+    if (self.engine == LC2TouchEngineHID) { [self hidPhase:1 point:point]; return; }
+    [self onMain:^{ [self synthMoveAt:point]; }];
+}
+- (void)touchUp:(CGPoint)point {
+    if (self.engine == LC2TouchEngineHID) { [self hidPhase:2 point:point]; return; }
+    [self onMain:^{ [self synthEndAt:point]; }];
+}
+
+#pragma mark - UIKit 合成引擎
+
+/// 一次完整点击：down -> 保持（后台线程 sleep）-> up。返回 NO 表示触摸对象构造失败。
+- (BOOL)synthTapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
+    __block BOOL began = NO;
+    [self onMain:^{ began = [self synthBeginAt:point]; }];
+    if (!began) return NO;
+    [NSThread sleepForTimeInterval:MAX(1, holdMs) / 1000.0];
+    [self onMain:^{ [self synthEndAt:point]; }];
+    return YES;
+}
+
+- (UIView *)resolveHitViewAt:(CGPoint)p window:(UIWindow **)outWindow {
+    UIWindow *w = [LC2Screen targetWindow];
+    if (!w) {
+        LC2Logf(@"[touch] 找不到目标窗口");
+        return nil;
+    }
+    if (outWindow) *outWindow = w;
+
+    UIView *v = nil;
+    // 游戏窗口自身 hit-test；我们的悬浮窗是独立 window，不会干扰该结果。
+    if (CGRectContainsPoint(w.bounds, p)) {
+        v = [w hitTest:p withEvent:nil];
+    }
+    if (!v || v == w) {
+        // 命中裸 window 时，退到其根视图（游戏主视图通常在此）。
+        v = w.rootViewController.view ?: w;
+    }
+    return v;
+}
+
+- (BOOL)synthBeginAt:(CGPoint)p {
+    LC2InstallTouchGetterHooks();
+
+    // 清理可能残留的单指状态。
+    if (self.activeTouch) [self synthEndAt:p];
+
+    UIWindow *w = nil;
+    UIView *v = [self resolveHitViewAt:p window:&w];
+    if (!w || !v) return NO;
+
+    UITouch *touch = LC2CreateTouch(w, v, p, self.nextIdentifier++);
+    if (!touch) return NO;
+
+    self.activeTouch = touch;
+    self.activeWindow = w;
+    self.activeView = v;
+
+    [self dispatchPhase:UITouchPhaseBegan touch:touch view:v window:w tap:YES];
+    return YES;
+}
+
+- (void)synthMoveAt:(CGPoint)p {
+    UITouch *touch = self.activeTouch;
+    UIView *v = self.activeView;
+    UIWindow *w = self.activeWindow;
+    if (!touch || !v || !w) return;
+    LC2TouchUpdate(touch, p, UITouchPhaseMoved, NO);
+    [self dispatchPhase:UITouchPhaseMoved touch:touch view:v window:w tap:NO];
+}
+
+- (void)synthEndAt:(CGPoint)p {
+    UITouch *touch = self.activeTouch;
+    UIView *v = self.activeView;
+    UIWindow *w = self.activeWindow;
+    if (!touch || !v || !w) {
+        // 没有活动触摸时也清理状态。
+        self.activeTouch = nil; self.activeView = nil; self.activeWindow = nil;
+        return;
+    }
+    LC2TouchUpdate(touch, p, UITouchPhaseEnded, YES);
+    [self dispatchPhase:UITouchPhaseEnded touch:touch view:v window:w tap:YES];
+
+    self.activeTouch = nil;
+    self.activeView = nil;
+    self.activeWindow = nil;
+}
+
+- (void)dispatchPhase:(UITouchPhase)phase
+                touch:(UITouch *)touch
+                 view:(UIView *)view
+               window:(UIWindow *)window
+                  tap:(BOOL)isTap {
+    BOOL finished = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
+    UIEvent *event = LC2CreateEvent(touch, finished);
+    NSSet<UITouch *> *touches = [NSSet setWithObject:touch];
+
+    // 路径 1：走窗口的事件分发（UIKit 正常响应链 / 手势）。
+    if (event) {
+        @try { [window sendEvent:event]; }
+        @catch (__unused NSException *e) { LC2Logf(@"[touch] sendEvent 异常：%@", e); }
+    }
+
+    // 路径 2：直接把触摸回调发给命中视图（合成事件在部分系统上 sendEvent 不可靠）。
+    @try {
+        switch (phase) {
+            case UITouchPhaseBegan:     [view touchesBegan:touches withEvent:event]; break;
+            case UITouchPhaseMoved:     [view touchesMoved:touches withEvent:event]; break;
+            case UITouchPhaseEnded:     [view touchesEnded:touches withEvent:event]; break;
+            case UITouchPhaseCancelled: [view touchesCancelled:touches withEvent:event]; break;
+            default: break;
+        }
+    } @catch (__unused NSException *e) {
+        LC2Logf(@"[touch] 直接 touches 回调异常：%@", e);
+    }
+}
+
+#pragma mark - HID 引擎（备选）
+
+- (void)hidTapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
+    [self onMain:^{ [self hidPhase:0 point:point]; }];
+    [NSThread sleepForTimeInterval:MAX(1, holdMs) / 1000.0];
+    [self onMain:^{ [self hidPhase:2 point:point]; }];
+}
+
+- (void)hidSetupClientIfNeeded {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         self.hidClient = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
         if (self.hidClient) {
-            IOHIDEventSystemClientScheduleWithRunLoop(
-                self.hidClient, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+            IOHIDEventSystemClientScheduleWithRunLoop(self.hidClient, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
         }
     });
 }
 
-/// 把一次手指状态（down/move/up）作为完整的 Hand+Finger 事件发出。
-- (void)sendPhase:(NSInteger)phase point:(CGPoint)p {
-    // phase: 0=down 1=move 2=up
-    uint32_t parentMask = kLC2MaskRange | kLC2MaskTouch |
-                          kLC2MaskPosition | kLC2MaskIdentity;
+- (void)hidPhase:(NSInteger)phase point:(CGPoint)p {
+    uint32_t parentMask = kLC2HIDMaskRange | kLC2HIDMaskTouch |
+                          kLC2HIDMaskPosition | kLC2HIDMaskIdentity;
     uint32_t parentTouch = (phase == 2) ? 0 : 1;
 
-    LC2IOHIDEventRef parent = IOHIDEventCreateDigitizerEvent(
-        kCFAllocatorDefault, mach_absolute_time(),
-        kLC2TransducerHand, 0, 0,
-        parentMask, 0,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0, parentTouch, 0);
+    LC2HIDEventRef parent = IOHIDEventCreateDigitizerEvent(
+        kCFAllocatorDefault, mach_absolute_time(), kLC2HIDTransducerHand, 0, 0,
+        parentMask, 0, 0, 0, 0, 0, 0, 0, parentTouch, 0);
     if (!parent) return;
 
-    uint32_t childMask = kLC2MaskIdentity;
-    if (phase == 1) {
-        childMask |= kLC2MaskPosition;
-    } else {
-        childMask |= (kLC2MaskTouch | kLC2MaskRange);
-    }
+    uint32_t childMask = kLC2HIDMaskIdentity;
+    if (phase == 1) childMask |= kLC2HIDMaskPosition;
+    else childMask |= (kLC2HIDMaskTouch | kLC2HIDMaskRange);
     boolean_t isTouch = (phase == 2) ? 0 : 1;
 
-    LC2IOHIDEventRef child = IOHIDEventCreateDigitizerFingerEvent(
-        kCFAllocatorDefault, mach_absolute_time(),
-        1, 3, childMask,
-        (float)p.x, (float)p.y, 0.0f, 0.0f, 0.0f,
-        isTouch, isTouch, 0);
-
+    LC2HIDEventRef child = IOHIDEventCreateDigitizerFingerEvent(
+        kCFAllocatorDefault, mach_absolute_time(), 1, 3, childMask,
+        (float)p.x, (float)p.y, 0, 0, 0, isTouch, isTouch, 0);
     if (child) {
         IOHIDEventAppendEvent(parent, child, 0);
         CFRelease(child);
     }
 
-    [self postEvent:parent atPoint:p];
-    CFRelease(parent);
-}
-
-- (void)postEvent:(LC2IOHIDEventRef)event atPoint:(CGPoint)p {
     UIWindow *window = [LC2Screen targetWindow];
-
-    // 路径 1（主要）：通过窗口 contextId 走进程内 UIKit 事件队列，
-    // 事件只投递给本 App，不需要系统级 HID 权限。
     if (window) {
         uint32_t contextID = 0;
-        if ([window respondsToSelector:@selector(_contextId)]) {
-            contextID = [window _contextId];
-        }
+        if ([window respondsToSelector:@selector(_contextId)]) contextID = [window _contextId];
         if (self.bksSetInfo && contextID != 0) {
-            self.bksSetInfo(event, contextID, 0, 0, NULL, 0, 0);
+            self.bksSetInfo(parent, contextID, 0, 0, NULL, 0, 0);
         }
         UIApplication *app = UIApplication.sharedApplication;
         if ([app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
-            [app _enqueueHIDEvent:event];
+            [app _enqueueHIDEvent:parent];
         }
     }
 
-    // 路径 2（兜底）：系统 HID 客户端分发（沙盒内可能静默失败）。
-    [self setupClientIfNeeded];
-    IOHIDEventSetSenderID(event, kLC2SenderID);
-    if (self.hidClient) {
-        IOHIDEventSystemClientDispatchEvent(self.hidClient, event);
-    }
-}
+    [self hidSetupClientIfNeeded];
+    IOHIDEventSetSenderID(parent, kLC2HIDSenderID);
+    if (self.hidClient) IOHIDEventSystemClientDispatchEvent(self.hidClient, parent);
 
-- (void)touchDown:(CGPoint)point {
-    [self performOnMain:^{ [self sendPhase:0 point:point]; }];
-}
-
-- (void)touchMove:(CGPoint)point {
-    [self performOnMain:^{ [self sendPhase:1 point:point]; }];
-}
-
-- (void)touchUp:(CGPoint)point {
-    [self performOnMain:^{ [self sendPhase:2 point:point]; }];
-}
-
-- (void)tapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
-    [self touchDown:point];
-    // 按住等待在调用线程（执行器后台队列）进行，不阻塞主线程。
-    [NSThread sleepForTimeInterval:MAX(1, holdMs) / 1000.0];
-    [self touchUp:point];
-}
-
-- (void)performOnMain:(void (^)(void))block {
-    if ([NSThread isMainThread]) {
-        block();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), block);
-    }
+    CFRelease(parent);
 }
 
 @end
