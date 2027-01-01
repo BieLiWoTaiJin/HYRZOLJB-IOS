@@ -1,129 +1,111 @@
 # LC2Click · LiveContainer 顺序动作连点器 dylib
 
-一个注入到 **LiveContainer（LC）** 内 App 使用的 iOS arm64 dylib：屏幕上有一个可拖动悬浮球，
-点开是配置面板，可以添加多个动作并**按顺序循环执行**：
+注入到 **LiveContainer（LC）** 内 App 使用的 iOS arm64 dylib：屏幕上一个可拖动悬浮球，
+点开是**紧凑小窗面板**（约 272×440，可拖标题栏移动），可添加多个动作并**按顺序循环执行**：
 
 - **👆 点击指定坐标**：全屏十字线拾取坐标，可设按住时长；
-- **🔍 识图获取坐标再点击**：从实时截图框选模板图，自研灰度匹配（降采样粗扫 + NCC 精修，
-  不依赖 OpenCV），命中后点匹配中心（可加偏移），支持相似度阈值、搜索区域、失败有限/无限重试；
-- **⏱ 等待**：固定毫秒等待；
-- 序列级 **循环 1 遍 / N 遍 / 无限**、默认动作间隔、运行中随时停止（等待 20ms 粒度可中断）；
-- 动作列表支持开关、删除、拖拽排序；配置与模板图 JSON/PNG 持久化，杀进程不丢；
-- 内置**截图 / 坐标点击 / 识图**三个自检工具和环形运行日志，方便真机校准。
+- **🔍 识图获取坐标再点击**：从实时截图框选模板，自研灰度匹配（降采样粗扫 + NCC 精修，
+  不依赖 OpenCV），命中后点匹配中心（可加偏移），支持阈值、搜索区域、有限/无限重试；
+- **⏱ 等待**：固定毫秒；
+- 序列级 **循环 1 遍 / N 遍 / 无限**、默认间隔；运行中点悬浮球即停止；
+- 动作支持开关、左滑删除、排序模式拖拽；配置与模板 JSON/PNG 持久化；
+- 内置**截图 / 坐标点击 / 识图**自检、触摸引擎切换和环形运行日志。
 
-> 本工程为**全新原创代码**，仅参考了公开的进程内触摸合成路线
-> （IOHID 数字事件 + `_enqueueHIDEvent:`，与公开项目 TouchSimulator-iOS16 及常见 LC 连点器一致），
-> 不包含任何第三方 dylib 的二进制或反编译代码。
+> 全新原创代码。触摸合成参考了公开同类实现所揭示的系统私有结构（UITouch ivar、
+> `UITouchesEvent _initWithEvent:touches:`、IOHID 数字事件），实现为自己的双引擎方案，
+> 不含任何第三方 dylib 或其反编译代码。
 
 ---
 
-## 1. 目录结构
+## 1. 目录
 
 ```
 连点器v2/
-├─ Makefile                     # macOS + Xcode 直接 make 出 build/LC2Click.dylib
-├─ .github/workflows/build.yml  # GitHub Actions：主机单测 + arm64 编译 + 上传 artifact
-├─ tools/push_github_api.py      # 仅用标准库的 GitHub API 推送脚本（token 走环境变量）
-├─ tests/test_matcher.c         # 匹配核心主机端单测（gcc/clang，无需 iOS）
+├─ Makefile                     # macOS + Xcode：make 出 build/LC2Click.dylib
+├─ .github/workflows/build.yml  # 主机单测 + arm64 编译 + 上传 artifact
+├─ tools/push_github_api.py      # 仅标准库的 GitHub API 推送脚本
+├─ tests/test_matcher.c         # 匹配核心主机端单测
 └─ src/
-   ├─ LC2Main.m                 # dylib constructor 入口
-   ├─ Core/                     # 模型、存储、执行器、触摸、截图、日志
-   ├─ Match/                    # 纯 C 匹配核心 + UIImage 封装
-   └─ UI/                       # 悬浮窗、悬浮球、主面板、编辑页、拾取/裁剪覆盖层
+   ├─ LC2Main.m                 # constructor 入口
+   ├─ Core/   模型/存储/执行器/触摸(双引擎)/截图/日志
+   ├─ Match/  纯 C 匹配核心 + UIImage 封装
+   └─ UI/     悬浮窗/悬浮球/紧凑面板/编辑卡片/拾取裁剪/卡片模态
 ```
 
 ## 2. 编译
 
-### 方式 A：GitHub Actions（推荐，无需 Mac）
-
-把本工程推到 GitHub 仓库后，Actions 会自动：
-
-1. 在 macOS runner 上用主机 clang 编译并运行 `tests/test_matcher.c`（17 项断言）；
-2. `make` 编译出 `build/LC2Click.dylib`（arm64，iOS 14+）；
-3. 在该次运行的 **Artifacts** 下载 `LC2Click-dylib`（解压得到 dylib）。
-
-也可以在仓库 Actions 页手动 `Run workflow`。
-
-### 方式 B：本机 macOS
-
-```bash
-make test     # 可选：先跑匹配算法单测
-make          # 产物：build/LC2Click.dylib
-```
-
-需要完整 Xcode（提供 iphoneos SDK 与 `xcrun clang`）。产物未签名，属正常，LC 会在启动前自动重签名。
-
-### 方式 C：WSL / Linux 只跑算法单测
-
-```bash
-bash tests/run_host_tests.sh
-```
+- **GitHub Actions（推荐）**：推送后自动跑主机单测、`make` 出 arm64 dylib，在该次运行
+  Artifacts 下载 `LC2Click-dylib`。
+- **本机 macOS**：`make test && make`，产物 `build/LC2Click.dylib`（未签名，LC 会自动重签）。
+- **WSL/Linux 只跑算法单测**：`bash tests/run_host_tests.sh`。
 
 ## 3. 安装到 LiveContainer
 
-1. 拿到 `LC2Click.dylib`（CI artifact 或本机编译产物）；
-2. 打开 LiveContainer → **Tweaks**：
-   - 全局生效：导入到根 `Tweaks` 文件夹；
-   - 只对某个游戏生效（推荐）：新建一个文件夹（如 `lc2`），把 dylib 导入进去，
-     然后到该 App 的设置里把 **Tweak Folder** 选为这个文件夹；
-3. 确保该 App 没有关闭 TweakLoader（App 设置里不要开 “Don't Inject TweakLoader”）；
-4. 启动 App，屏幕右侧出现绿色 **LC** 悬浮球即注入成功。
+1. 取得 `LC2Click.dylib`（CI artifact 或 `dist/`）；
+2. LC → **Tweaks** → 新建文件夹（如 `lc2`）→ 导入 dylib；
+3. 目标 App 设置里把 **Tweak Folder** 选为 `lc2`（不要开 Don't Inject TweakLoader）；
+4. 启动 App，出现绿色 **LC** 球即成功。
 
-> LC 会在 App 启动前自动对 tweak 重签名；若提示签名问题，在 Tweaks 页对该文件手动 **Sign**。
+## 4. 使用（紧凑小窗版）
 
-## 4. 使用
-
-1. 点悬浮球打开面板；
-2. 底部 **＋点击 / ＋识图 / ＋等待** 添加动作，添加后自动进入编辑页：
-   - **点击**：点“点击位置”→ 在屏幕上点/拖十字线 → 确定；可设按住时长；
-   - **识图**：点“截取 / 更换模板”→ 在当前截图上拖框选中目标按钮/图标 → 确定；
-     调相似度（默认 0.82）、可选“指定区域”缩小搜索范围、设失败重试（默认无限，200ms 一次）；
+1. **点悬浮球**打开小面板；拖动顶部标题栏可移动面板；
+2. 点底部 **＋ 添加动作**，选择类型后弹出**编辑小卡片**（不是全屏页）：
+   - **点击**：“点击位置”→ 在屏幕上点/拖十字线 → 确定；设按住时长；可用“测试点击此坐标”；
+   - **识图**：“截取 / 更换模板”→ 在截图上拖框选中目标 → 调相似度（默认 0.82）、
+     可选“指定区域”、失败重试（默认无限，200ms 一次）；可用“识图测试”；
    - **等待**：填毫秒；
-3. 在面板顶部设循环次数（1 遍 / N 遍 / 无限）和默认动作间隔；
-4. 点 **开始**：悬浮球变橙色 ●，状态行显示当前动作；点 **停止**（或悬浮球）可中断；
-5. 动作可拖动排序（先点“排序/删除”）、用行内开关临时禁用、左滑删除；
-6. 配置自动保存到被注入 App 沙盒：`Documents/LC2/config.json` 与 `Documents/LC2/templates/*.png`。
+   - 编辑卡片右上角“保存”，左上角“取消”；
+3. 面板里设循环（1遍 / N遍 / ∞）和默认间隔；
+4. 点 **▶ 开始**：面板会自动收起，悬浮球变橙色 ●；**运行中点悬浮球 = 停止**；
+   空闲时点悬浮球重新打开面板；
+5. 动作行内开关可临时禁用，左滑删除，点“排序”进入拖拽排序；
+6. 配置保存在被注入 App 沙盒：`Documents/LC2/config.json`、`Documents/LC2/templates/*.png`。
 
-### 真机校准（重要）
+### 真机自检与“点击没反应”排查（重要）
 
-不同设备/方向下坐标与截图可能需要校准，面板 **自检** 提供：
+面板 → **自检**：
 
-- **① 截图测试**：显示抓到的画面与尺寸。若全黑，说明目标 App 用了受保护/特殊渲染
-  （见“已知限制”）；
-- **② 坐标点击测试**：拾取一个点后 1.2s 自动点击，验证触摸注入与坐标空间是否正确；
-- **③ 识图测试**：选一个识图动作，立即截当前屏匹配，显示命中框/最高相似度/耗时相关日志。
+- **① 截图测试**：确认能抓到游戏画面（若全黑 = 受保护/特殊渲染，见已知限制）；
+- **② 坐标点击测试**：拾取一个明显按钮的位置，1 秒后自动点击。
+  - 日志会记录 `[touch] #1 begin(x,y) win=... hit=...`：`hit=` 是实际命中的视图类名，
+    可据此判断坐标/命中是否正确；
+- **③ 识图测试**：显示命中框、中心坐标与相似度；
+- **④ 触摸引擎切换**：默认 **UIKit 合成**（进程内直接构造 UITouch/Event 并
+  `window sendEvent` + 直接 `touchesBegan/Ended` 双投递，不依赖 HID 权限/contextId，
+  对横屏坐标更稳）；若目标游戏不响应，切到 **HID 事件**（IOHID + `_enqueueHIDEvent`）再测。
 
-**日志** 按钮可查看、复制最近 200 条运行日志（同时输出到系统 NSLog，可用 Console.app 过滤 `[LC2]`）。
+如果两种引擎都无效：点面板 **日志 → 复制**，把含 `[touch]`、`[自检]`、`识图` 的日志反馈，
+并说明是竖屏还是横屏、目标 App/游戏名称。
 
-## 5. 工作原理（简述）
+## 5. 工作原理
 
-- **触摸**：`LC2Touch` 构造 Hand + Finger 的 IOHID 数字事件，用
-  `BKSHIDEventSetDigitizerInfo` 绑定目标窗口 `_contextId`，优先经
-  `-[UIApplication _enqueueHIDEvent:]` 在**进程内**投递（无需系统级 HID 权限），
-  并以 `IOHIDEventSystemClientDispatchEvent` 兜底；
+- **触摸（双引擎）**：
+  - UIKit（默认）：写 UITouch 私有 ivar（位置/相位/触摸标志/标识），用 `UITouchesEvent`
+    的 `_initWithEvent:touches:` + GSEvent 代理构造事件，`[window sendEvent:]` 走手势/控件分发，
+    并对非 UIControl 的命中视图直接调用 `touchesBegan/Moved/Ended`（合成事件仅靠 sendEvent
+    在部分系统/游戏上不可靠）；对 UITouch 的 `view/window` getter 做关联对象兜底；
+  - HID（备选）：Hand+Finger 数字事件，`BKSHIDEventSetDigitizerInfo` 绑定窗口 `_contextId`，
+    优先 `_enqueueHIDEvent:`，`IOHIDEventSystemClientDispatchEvent` 兜底。
 - **截图**：主线程对目标 keyWindow `drawViewHierarchyInRect:`，失败回退 `renderInContext:`；
-- **识图**：截图与模板都转 8-bit 灰度 → 区域平均降采样 → 粗图 NCC 全步长搜索并保留
-  空间候选 → 候选邻域全分辨率 NCC 精修，返回最佳中心与相似度；
-- **执行**：独立串行队列跑序列，截图 `dispatch_sync` 回主线程，匹配在后台，
-  等待按 20ms 分片以便停止即时生效；
-- **界面**：独立 `UIWindow`（`UIWindowLevelAlert+2`），根视图与 window 的 `hitTest`
-  对空白区域返回 nil，因此面板/悬浮球之外的触摸照常穿透到游戏。
+- **识图**：灰度 → 区域平均降采样 → 粗图 NCC 全步长搜索保留空间候选 → 候选邻域全分辨率 NCC 精修；
+- **执行**：独立串行队列，截图回主线程、匹配在后台，等待按 20ms 分片可即时停止；
+- **悬浮窗**：独立 `UIWindow`（Alert+2），window 与根视图 `hitTest` 对空白返回 nil，
+  面板/球之外的触摸穿透到游戏。
 
 ## 6. 已知限制 / 风险
 
-1. **尚未经真机验证**：编译与算法单测已在主机通过，但触摸坐标方向、截图兼容性、
-   各 iOS 版本私有 API 行为需要按“真机校准”流程实测；如有问题请把 **日志** 复制反馈。
-2. **Metal/DRM/防截屏画面**：`drawViewHierarchy` 对普通 UIKit/多数 Unity 游戏有效
-   （同类 LC 连点器长期使用同一路线），但对显式保护的 Surface 可能截到黑屏；
-   若自检①全黑，后续版本需加 Metal 纹理回读 / ReplayKit 抓帧。
-3. **横竖屏与分辨率**：模板由同一台设备的实时截图裁剪，天然匹配当前分辨率；
-   切换横竖屏后建议重新框选模板与坐标。
-4. **私有 API**：`_enqueueHIDEvent:`、IOHID、BackBoard 符号随 iOS 版本可能变化；
-   已做弱符号/双路径处理，但若未来系统移除该入口，需要更新触摸层。
-5. 配置保存在**当前被注入 App 的沙盒**内；卸载/重装该 App 或清除其数据会丢失配置，
-   可先用“日志/截图”留存模板，后续版本再加配置导入导出。
+1. **尚未经真机验证**：编译与算法单测已通过，但触摸在具体 iOS 版本/游戏（尤其 Metal、
+   横屏）上的表现需用上面的自检确认；UIKit/HID 双引擎 + 命中视图日志用于快速定位。
+2. **Metal/DRM/防截屏画面**：`drawViewHierarchy` 对普通 UIKit 与多数 Unity 游戏有效，
+   对显式保护的 Surface 可能黑屏；若自检①全黑，后续需加 Metal 纹理回读 / ReplayKit 抓帧。
+3. **横屏坐标**：UIKit 引擎全程使用窗口 point 坐标与 `hitTest`，理论上无 HID 物理坐标方向问题；
+   若仍有整体偏移，用自检②拾取屏幕上已知点，对照日志中的 `(x,y)` 与 `hit=` 视图即可判断。
+4. **私有 API**：UITouch/UITouchesEvent/`_enqueueHIDEvent:`/IOHID/BKS 随系统版本可能变化；
+   已做 ivar/选择子存在性判断、@try 与引擎自动回退，避免直接崩溃。
+5. 配置在**当前被注入 App 的沙盒**内，卸载/清数据会丢失；配置导入导出、滑动/长按/双击、
+   识色/OCR、录制等为后续增量（触摸层已保留 move 原语）。
 
 ## 7. 免责声明
 
-本项目仅用于学习 iOS 运行时、图形匹配与自动化技术；请遵守目标 App 的用户协议与当地法律法规，
-勿用于作弊、批量骚扰等不当用途。使用风险由使用者自行承担。
+仅供学习 iOS 运行时、图形匹配与自动化技术；请遵守目标 App 协议与当地法规，勿用于作弊、
+骚扰等不当用途，风险自负。
