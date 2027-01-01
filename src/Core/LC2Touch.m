@@ -493,6 +493,22 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
 #pragma mark - HID 引擎（备选）
 
 - (void)hidTapAt:(CGPoint)point holdMs:(NSInteger)holdMs {
+    // 先确保 HID client 已创建并注册到主 runloop；首次创建后给 runloop 一次调度机会，
+    // 避免首个 down 事件被丢（日志里 phase=0 时 client=0 即是此问题）。
+    __block BOOL needWarmup = NO;
+    if ([NSThread isMainThread]) {
+        needWarmup = (self.hidClient == NULL);
+        [self hidSetupClientIfNeeded];
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            needWarmup = (self.hidClient == NULL);
+            [self hidSetupClientIfNeeded];
+        });
+    }
+    if (needWarmup) {
+        [NSThread sleepForTimeInterval:0.05];
+    }
+
     [self onMain:^{ [self hidPhase:0 point:point]; }];
     [NSThread sleepForTimeInterval:MAX(1, holdMs) / 1000.0];
     [self onMain:^{ [self hidPhase:2 point:point]; }];
