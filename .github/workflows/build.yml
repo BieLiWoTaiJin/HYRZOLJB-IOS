@@ -16,7 +16,8 @@ jobs:
         run: bash tests/run_host_tests.sh
 
       - name: Build arm64 dylib
-        run: make
+        # -k：尽量编译所有源文件，一次 CI 暴露全部编译错误（失败仍会让该步骤变红）。
+        run: make -k
 
       - name: Verify binary
         run: |

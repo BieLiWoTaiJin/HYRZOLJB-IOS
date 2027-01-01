@@ -5,6 +5,7 @@
 #import "LC2Screen.h"
 #import "LC2Types.h"
 #import "LC2Log.h"
+#import <QuartzCore/QuartzCore.h>
 
 @implementation LC2Screen
 

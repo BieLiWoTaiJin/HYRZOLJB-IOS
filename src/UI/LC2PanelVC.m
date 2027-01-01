@@ -389,9 +389,11 @@
 }
 
 - (void)onSwitch:(UISwitch *)sw {
-    NSArray *actions = LC2Store.shared.config.actions;
-    if (sw.tag >= 0 && sw.tag < (NSInteger)actions.count) {
-        actions[sw.tag].enabled = sw.on;
+    NSMutableArray<LC2Action *> *actions = LC2Store.shared.config.actions;
+    NSInteger tag = sw.tag;
+    if (tag >= 0 && tag < (NSInteger)actions.count) {
+        LC2Action *a = actions[tag];
+        a.enabled = sw.on;
         [LC2Store.shared save];
     }
 }
