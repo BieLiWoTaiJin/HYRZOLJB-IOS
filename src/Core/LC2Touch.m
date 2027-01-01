@@ -218,23 +218,31 @@ static UIEvent *LC2CreateEvent(UITouch *touch, BOOL finished) {
 typedef const struct __IOHIDEvent *LC2HIDEventRef;
 typedef struct __IOHIDEventSystemClient *LC2HIDClientRef;
 
+// 注意：arm64(LP64) 上 IOHIDFloat 为 double。早期版本误声明为 float，
+// 会导致系统按 double 读取坐标时 x/y 变成乱码（轨迹位置对、实际点不中）。
 extern LC2HIDEventRef IOHIDEventCreateDigitizerEvent(
     CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-    float, float, float, float, float, uint32_t, uint32_t, uint32_t);
+    double, double, double, double, double, uint32_t, uint32_t, uint32_t);
 extern LC2HIDEventRef IOHIDEventCreateDigitizerFingerEvent(
     CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
-    float, float, float, float, float, boolean_t, boolean_t, uint32_t);
+    double, double, double, double, double, uint32_t, uint32_t, uint32_t);
 extern void IOHIDEventAppendEvent(LC2HIDEventRef, LC2HIDEventRef, uint32_t);
+extern void IOHIDEventSetIntegerValue(LC2HIDEventRef, uint32_t field, int64_t value);
+extern void IOHIDEventSetFloatValue(LC2HIDEventRef, uint32_t field, double value);
 extern void IOHIDEventSetSenderID(LC2HIDEventRef, uint64_t);
 extern LC2HIDClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
 extern void IOHIDEventSystemClientScheduleWithRunLoop(LC2HIDClientRef, CFRunLoopRef, CFStringRef);
 extern void IOHIDEventSystemClientDispatchEvent(LC2HIDClientRef, LC2HIDEventRef);
 
-static const uint32_t kLC2HIDTransducerHand = 3;
-static const uint32_t kLC2HIDMaskRange    = 1 << 0;
-static const uint32_t kLC2HIDMaskTouch    = 1 << 1;
-static const uint32_t kLC2HIDMaskPosition = 1 << 2;
-static const uint32_t kLC2HIDMaskIdentity = 1 << 3;
+// 以下常量取自同一台设备上真机有效的「老贝贝连点器 v5.0.2」反汇编
+// （事件构造 0xc02c4 / 0xc03a0 / 0xc04cc，发送 0xc1850）。
+static const uint32_t kLC2DigitizerTransducer      = 0x23;        // 0xc0314 / 字段 0xB000D
+static const uint32_t kLC2FieldTransducerType      = 0x000B000D;
+static const uint32_t kLC2FieldFlagE               = 0x000B000E;  // 固定 1
+static const uint32_t kLC2FieldFlagF               = 0x000B000F;  // 固定 1
+static const uint32_t kLC2FieldRadiusMajor         = 0x000B0014; // float 2.0
+static const uint32_t kLC2FieldRadiusMinor         = 0x000B0015; // float 2.0
+static const uint32_t kLC2FieldDisplayIntegrated   = 0x000B0019; // 固定 1
 static const uint64_t kLC2HIDSenderID = 0xDEFACEDBEEFFECE5ULL;
 
 @interface UIApplication (LC2HIDPrivate)
@@ -269,8 +277,11 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
 }
 
 + (LC2TouchEngine)savedEngine {
-    NSInteger v = [NSUserDefaults.standardUserDefaults integerForKey:kLC2TouchEngineKey];
-    return (v == LC2TouchEngineHID) ? LC2TouchEngineHID : LC2TouchEngineUIKit;
+    // 新默认走 HID：与同一设备上真机有效的老贝贝连点器相同的系统事件路线。
+    // 仅当用户在自检里显式选择过引擎时才尊重其选择（UIKit=0 / HID=1）。
+    NSNumber *v = [NSUserDefaults.standardUserDefaults objectForKey:kLC2TouchEngineKey];
+    if (!v) return LC2TouchEngineHID;
+    return (v.integerValue == LC2TouchEngineHID) ? LC2TouchEngineHID : LC2TouchEngineUIKit;
 }
 + (void)saveEngine:(LC2TouchEngine)engine {
     [NSUserDefaults.standardUserDefaults setInteger:engine forKey:kLC2TouchEngineKey];
@@ -498,46 +509,71 @@ typedef void (*LC2BKSSetDigitizerFn)(LC2HIDEventRef, uint32_t, uint8_t, uint8_t,
 }
 
 - (void)hidPhase:(NSInteger)phase point:(CGPoint)p {
-    uint32_t parentMask = kLC2HIDMaskRange | kLC2HIDMaskTouch |
-                          kLC2HIDMaskPosition | kLC2HIDMaskIdentity;
-    uint32_t parentTouch = (phase == 2) ? 0 : 1;
+    // 精确对齐老贝贝 v5.0.2 真机有效的单指事件序列：
+    // parent(type=0x23,mask=2) + 一组 Digitizer 字段；finger(index=identity=1,mask=7,
+    // 坐标 double, range/touch 随按下/抬起变化) + 半径 2.0；BKS 绑定 context 后 dispatch。
+    uint32_t active = (phase == 2) ? 0 : 1;
 
     LC2HIDEventRef parent = IOHIDEventCreateDigitizerEvent(
-        kCFAllocatorDefault, mach_absolute_time(), kLC2HIDTransducerHand, 0, 0,
-        parentMask, 0, 0, 0, 0, 0, 0, 0, parentTouch, 0);
-    if (!parent) return;
+        kCFAllocatorDefault, mach_absolute_time(),
+        kLC2DigitizerTransducer, 0, 0,
+        2, 0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0, 1, 0);
+    if (!parent) {
+        LC2Logf(@"[touch-hid] parent 事件创建失败");
+        return;
+    }
 
-    uint32_t childMask = kLC2HIDMaskIdentity;
-    if (phase == 1) childMask |= kLC2HIDMaskPosition;
-    else childMask |= (kLC2HIDMaskTouch | kLC2HIDMaskRange);
-    boolean_t isTouch = (phase == 2) ? 0 : 1;
+    IOHIDEventSetIntegerValue(parent, kLC2FieldDisplayIntegrated, 1);
+    IOHIDEventSetIntegerValue(parent, kLC2FieldTransducerType, kLC2DigitizerTransducer);
+    IOHIDEventSetIntegerValue(parent, kLC2FieldFlagE, 1);
+    IOHIDEventSetIntegerValue(parent, kLC2FieldFlagF, 1);
 
     LC2HIDEventRef child = IOHIDEventCreateDigitizerFingerEvent(
-        kCFAllocatorDefault, mach_absolute_time(), 1, 3, childMask,
-        (float)p.x, (float)p.y, 0, 0, 0, isTouch, isTouch, 0);
+        kCFAllocatorDefault, mach_absolute_time(),
+        1, 1, 7,
+        (double)p.x, (double)p.y, 0.0, 0.0, 0.0,
+        active, active, 0);
     if (child) {
+        IOHIDEventSetFloatValue(child, kLC2FieldRadiusMajor, 2.0);
+        IOHIDEventSetFloatValue(child, kLC2FieldRadiusMinor, 2.0);
         IOHIDEventAppendEvent(parent, child, 0);
         CFRelease(child);
     }
 
+    [self hidPostEvent:parent atPoint:p phase:phase];
+    CFRelease(parent);
+}
+
+- (void)hidPostEvent:(LC2HIDEventRef)event atPoint:(CGPoint)p phase:(NSInteger)phase {
     UIWindow *window = [LC2Screen targetWindow];
-    if (window) {
-        uint32_t contextID = 0;
-        if ([window respondsToSelector:@selector(_contextId)]) contextID = [window _contextId];
-        if (self.bksSetInfo && contextID != 0) {
-            self.bksSetInfo(parent, contextID, 0, 0, NULL, 0, 0);
-        }
-        UIApplication *app = UIApplication.sharedApplication;
-        if ([app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
-            [app _enqueueHIDEvent:parent];
-        }
+    uint32_t contextID = 0;
+    if ([window respondsToSelector:@selector(_contextId)]) contextID = [window _contextId];
+
+    static NSUInteger sHidLog = 0;
+    if (sHidLog < 8) {
+        sHidLog++;
+        LC2Logf(@"[touch-hid] phase=%ld (%.0f,%.0f) win=%@ ctx=0x%x bks=%d client=%d",
+                (long)phase, p.x, p.y, NSStringFromClass(window.class), contextID,
+                self.bksSetInfo != NULL, self.hidClient != NULL);
+    }
+
+    // BKSHIDEventSetDigitizerInfo(event, contextID, 0,0,NULL,0,0)：绑定到目标窗口上下文。
+    if (self.bksSetInfo && contextID != 0) {
+        self.bksSetInfo(event, contextID, 0, 0, NULL, 0.0, 0.0f);
+    } else if (sHidLog <= 8) {
+        LC2Logf(@"[touch-hid] 警告：未绑定 context（bks=%d ctx=0x%x），事件可能无法路由",
+                self.bksSetInfo != NULL, contextID);
     }
 
     [self hidSetupClientIfNeeded];
-    IOHIDEventSetSenderID(parent, kLC2HIDSenderID);
-    if (self.hidClient) IOHIDEventSystemClientDispatchEvent(self.hidClient, parent);
-
-    CFRelease(parent);
+    IOHIDEventSetSenderID(event, kLC2HIDSenderID);
+    if (self.hidClient) {
+        IOHIDEventSystemClientDispatchEvent(self.hidClient, event);
+    } else {
+        LC2Logf(@"[touch-hid] HID client 不可用，事件未 dispatch");
+    }
 }
 
 @end

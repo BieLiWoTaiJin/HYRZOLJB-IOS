@@ -14,7 +14,8 @@
 - 内置**截图 / 坐标点击 / 识图**自检、触摸引擎切换和环形运行日志。
 
 > 全新原创代码。触摸合成参考了公开同类实现所揭示的系统私有结构（UITouch ivar、
-> `UITouchesEvent _initWithEvent:touches:`、IOHID 数字事件），实现为自己的双引擎方案，
+> `UITouchesEvent _initWithEvent:touches:`、IOHID 数字事件），并按同设备真机有效的
+> 老贝贝连点器反汇编校准了 HID 事件字段/坐标类型；实现为自己的双引擎方案，
 > 不含任何第三方 dylib 或其反编译代码。
 
 ---
@@ -72,22 +73,23 @@
   - 日志会记录 `[touch] #1 begin(x,y) win=... hit=...`：`hit=` 是实际命中的视图类名，
     可据此判断坐标/命中是否正确；
 - **③ 识图测试**：显示命中框、中心坐标与相似度；
-- **④ 触摸引擎切换**：默认 **UIKit 合成**（进程内直接构造 UITouch/Event 并
-  `window sendEvent` + 直接 `touchesBegan/Ended` 双投递，不依赖 HID 权限/contextId，
-  对横屏坐标更稳）；若目标游戏不响应，切到 **HID 事件**（IOHID + `_enqueueHIDEvent`）再测。
+- **④ 触摸引擎切换**：默认 **HID 事件**（按同设备真机有效的老贝贝路线校准：arm64
+  `IOHIDFloat=double` 坐标、digitizer 字段、接触半径 2.0、`BKSHIDEventSetDigitizerInfo`
+  绑定窗口 `_contextId`、`IOHIDEventSystemClientDispatchEvent` 投递）。若目标游戏不响应，
+  切到 **UIKit 合成**再测。
 
-如果两种引擎都无效：点面板 **日志 → 复制**，把含 `[touch]`、`[自检]`、`识图` 的日志反馈，
+如果两种引擎都无效：点面板 **日志 → 复制**，把含 `[touch]`、`[touch-hid]`、`[自检]` 的日志反馈，
 并说明是竖屏还是横屏、目标 App/游戏名称。
 
 ## 5. 工作原理
 
-- **触摸（双引擎）**：
-  - UIKit（默认）：写 UITouch 私有 ivar（位置/相位/触摸标志/标识），用 `UITouchesEvent`
-    的 `_initWithEvent:touches:` + GSEvent 代理构造事件，`[window sendEvent:]` 走手势/控件分发，
-    并对非 UIControl 的命中视图直接调用 `touchesBegan/Moved/Ended`（合成事件仅靠 sendEvent
-    在部分系统/游戏上不可靠）；对 UITouch 的 `view/window` getter 做关联对象兜底；
-  - HID（备选）：Hand+Finger 数字事件，`BKSHIDEventSetDigitizerInfo` 绑定窗口 `_contextId`，
-    优先 `_enqueueHIDEvent:`，`IOHIDEventSystemClientDispatchEvent` 兜底。
+- **触摸（双引擎，默认 HID）**：
+  - HID（默认）：构造 Digitizer(parent)+Finger(child) IOHID 事件，按老贝贝真机有效参数设置
+    字段（display integrated / transducer / radius=2.0 / touch+range），绑定目标窗口
+    `_contextId` 后通过 `IOHIDEventSystemClientDispatchEvent` 投递；
+  - UIKit（备选）：写 UITouch 私有 ivar（位置/相位/触摸标志/标识），用 `UITouchesEvent`
+    `_initWithEvent:touches:` + GSEvent 代理构造事件，`sendEvent:` + 直接 `touches*` 双投递；
+    若 UITouch 结构在当前 iOS 上不兼容会自动回退 HID 并记录日志。
 - **截图**：主线程对目标 keyWindow `drawViewHierarchyInRect:`，失败回退 `renderInContext:`；
 - **识图**：灰度 → 区域平均降采样 → 粗图 NCC 全步长搜索保留空间候选 → 候选邻域全分辨率 NCC 精修；
 - **执行**：独立串行队列，截图回主线程、匹配在后台，等待按 20ms 分片可即时停止；
@@ -97,13 +99,13 @@
 ## 6. 已知限制 / 风险
 
 1. **尚未经真机验证**：编译与算法单测已通过，但触摸在具体 iOS 版本/游戏（尤其 Metal、
-   横屏）上的表现需用上面的自检确认；UIKit/HID 双引擎 + 命中视图日志用于快速定位。
+   横屏）上的表现仍需用上面的自检确认；轨迹 + `[touch]`/`[touch-hid]` 日志用于快速定位。
 2. **Metal/DRM/防截屏画面**：`drawViewHierarchy` 对普通 UIKit 与多数 Unity 游戏有效，
    对显式保护的 Surface 可能黑屏；若自检①全黑，后续需加 Metal 纹理回读 / ReplayKit 抓帧。
-3. **横屏坐标**：UIKit 引擎全程使用窗口 point 坐标与 `hitTest`，理论上无 HID 物理坐标方向问题；
-   若仍有整体偏移，用自检②拾取屏幕上已知点，对照日志中的 `(x,y)` 与 `hit=` 视图即可判断。
-4. **私有 API**：UITouch/UITouchesEvent/`_enqueueHIDEvent:`/IOHID/BKS 随系统版本可能变化；
-   已做 ivar/选择子存在性判断、@try 与引擎自动回退，避免直接崩溃。
+3. **横屏坐标**：当前统一使用目标窗口 point 坐标（与拾取/识图一致）；HID 事件也按同一坐标传入。
+   若出现整体偏移，用自检②对照轨迹坐标与 `[touch-hid]` 日志中的 `win/ctx` 判断。
+4. **私有 API**：UITouch/UITouchesEvent/IOHID/BKS 随系统版本可能变化；已做存在性判断、
+   @try 与引擎切换/回退，避免直接崩溃。
 5. 配置在**当前被注入 App 的沙盒**内，卸载/清数据会丢失；配置导入导出、滑动/长按/双击、
    识色/OCR、录制等为后续增量（触摸层已保留 move 原语）。
 
