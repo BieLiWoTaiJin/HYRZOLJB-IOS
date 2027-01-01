@@ -1,0 +1,238 @@
+//
+//  LC2App.m
+//
+
+#import "LC2App.h"
+#import "LC2Types.h"
+#import "LC2Log.h"
+#import "LC2Screen.h"
+#import "LC2Runner.h"
+#import "LC2FloatBall.h"
+#import "LC2PanelVC.h"
+#import "LC2UI.h"
+
+#pragma mark - 穿透根视图：空白区域不拦截触摸，事件落到下层游戏窗口
+
+@interface LC2PassthroughView : UIView
+@end
+
+@implementation LC2PassthroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return (hit == self) ? nil : hit;
+}
+@end
+
+@interface LC2RootVC : UIViewController
+@end
+
+@implementation LC2RootVC
+- (void)loadView {
+    self.view = [[LC2PassthroughView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.view.backgroundColor = UIColor.clearColor;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [LC2App.shared layoutContent];
+}
+- (BOOL)prefersStatusBarHidden { return NO; }
+@end
+
+// 关键：空白处连 window 也返回 nil，触摸才会落到下层游戏窗口；
+// 只重写根视图不够，因为 UIWindow 在子视图都不命中时会兜底返回自己。
+@interface LC2OverlayWindow : UIWindow
+@end
+
+@implementation LC2OverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self || [hit isKindOfClass:[LC2PassthroughView class]]) return nil;
+    return hit;
+}
+@end
+
+#pragma mark - App 协调器
+
+@interface LC2App ()
+@property (nonatomic, strong, nullable) UIWindow *overlayWindow;
+@property (nonatomic, strong) LC2FloatBall *ball;
+@property (nonatomic, strong, nullable) LC2PanelVC *panelVC;
+@property (nonatomic, strong) UIView *hitLayer;
+@property (nonatomic, weak) UIWindow *previousKeyWindow;
+@property (nonatomic, strong) NSTimer *retryTimer;
+@end
+
+@implementation LC2App
+
++ (instancetype)shared {
+    static LC2App *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[LC2App alloc] init]; });
+    return s;
+}
+
+- (void)start {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(onSceneActivated:)
+                                                   name:UISceneDidActivateNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(onRunnerState:)
+                                                   name:LC2RunnerStateNotification
+                                                 object:nil];
+        [LC2Runner shared].onHitRects = ^(NSArray<NSValue *> *rects) {
+            [LC2App.shared showHitRects:rects];
+        };
+        [self tryInstall];
+        // App 启动早期 scene 可能尚未激活，定时重试直到悬浮窗安装成功。
+        __weak typeof(self) weakSelf = self;
+        self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+            [weakSelf tryInstall];
+        }];
+    });
+}
+
+- (void)onSceneActivated:(NSNotification *)note {
+    [self tryInstall];
+}
+
+- (UIWindowScene *)activeScene {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState == UISceneActivationStateForegroundActive ||
+            ws.activationState == UISceneActivationStateForegroundInactive) {
+            return ws;
+        }
+    }
+    return nil;
+}
+
+- (void)tryInstall {
+    if (self.overlayWindow) {
+        [self.retryTimer invalidate];
+        self.retryTimer = nil;
+        return;
+    }
+    UIWindowScene *scene = [self activeScene];
+    if (!scene) return;
+    [self installWithScene:scene];
+}
+
+- (void)installWithScene:(UIWindowScene *)scene {
+    LC2RootVC *root = [[LC2RootVC alloc] init];
+    LC2OverlayWindow *window = [[LC2OverlayWindow alloc] initWithWindowScene:scene];
+    window.frame = UIScreen.mainScreen.bounds;
+    window.rootViewController = root;
+    window.windowLevel = UIWindowLevelAlert + 2;
+    window.tag = LC2_WINDOW_TAG;
+    window.backgroundColor = UIColor.clearColor;
+    window.userInteractionEnabled = YES;
+    window.hidden = NO;
+    self.overlayWindow = window;
+
+    self.ball = [[LC2FloatBall alloc] initWithFrame:CGRectMake(0, 0, 56, 56)];
+    __weak typeof(self) weakSelf = self;
+    self.ball.onTap = ^{ [weakSelf togglePanel]; };
+    [root.view addSubview:self.ball];
+    [self.ball restorePositionInBounds:root.view.bounds];
+
+    self.hitLayer = [[UIView alloc] initWithFrame:root.view.bounds];
+    self.hitLayer.backgroundColor = UIColor.clearColor;
+    self.hitLayer.userInteractionEnabled = NO;
+    self.hitLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [root.view insertSubview:self.hitLayer atIndex:0];
+
+    [self.retryTimer invalidate];
+    self.retryTimer = nil;
+    LC2Logf(@"LC2 悬浮窗已安装（windowLevel=%.0f）", window.windowLevel);
+}
+
+#pragma mark - 面板
+
+- (void)togglePanel {
+    if (self.panelVC) [self hidePanel];
+    else [self showPanel];
+}
+
+- (CGRect)panelFrame {
+    UIView *root = self.overlayWindow.rootViewController.view;
+    CGRect b = root.bounds;
+    CGFloat w = MIN(360, b.size.width - 24);
+    CGFloat h = MIN(620, b.size.height - 48);
+    if (h < 360) h = b.size.height - 16;
+    return CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
+}
+
+- (void)showPanel {
+    if (self.panelVC || !self.overlayWindow) return;
+
+    self.previousKeyWindow = [LC2Screen targetWindow];
+
+    LC2PanelVC *panel = [[LC2PanelVC alloc] init];
+    __weak typeof(self) weakSelf = self;
+    panel.onRequestClose = ^{ [weakSelf hidePanel]; };
+    self.panelVC = panel;
+
+    UIViewController *root = self.overlayWindow.rootViewController;
+    [root addChildViewController:panel];
+    panel.view.frame = [self panelFrame];
+    panel.view.autoresizingMask = UIViewAutoresizingFlexibleTopMargin |
+                                  UIViewAutoresizingFlexibleBottomMargin |
+                                  UIViewAutoresizingFlexibleLeftMargin |
+                                  UIViewAutoresizingFlexibleRightMargin;
+    [root.view addSubview:panel.view];
+    [panel didMoveToParentViewController:root];
+
+    [self.overlayWindow makeKeyWindow];
+    LC2Logf(@"打开配置面板");
+}
+
+- (void)hidePanel {
+    if (!self.panelVC) return;
+    LC2PanelVC *panel = self.panelVC;
+    [panel willMoveToParentViewController:nil];
+    [panel.view removeFromSuperview];
+    [panel removeFromParentViewController];
+    self.panelVC = nil;
+
+    // 把 key window 还给游戏，避免影响游戏内输入/事件。
+    UIWindow *prev = self.previousKeyWindow;
+    if (prev && !prev.hidden) [prev makeKeyWindow];
+    self.previousKeyWindow = nil;
+    LC2Logf(@"关闭配置面板");
+}
+
+- (void)layoutContent {
+    if (self.panelVC) self.panelVC.view.frame = [self panelFrame];
+    self.hitLayer.frame = self.overlayWindow.rootViewController.view.bounds;
+}
+
+#pragma mark - 状态与命中框
+
+- (void)onRunnerState:(NSNotification *)note {
+    LC2RunState s = (LC2RunState)[note.userInfo[LC2RunnerStateKey] integerValue];
+    [self.ball setRunning:(s == LC2RunStateRunning) stopping:(s == LC2RunStateStopping)];
+}
+
+- (void)showHitRects:(NSArray<NSValue *> *)rects {
+    if (!self.hitLayer) return;
+    for (NSValue *v in rects) {
+        CGRect r = [v CGRectValue];
+        UIView *box = [[UIView alloc] initWithFrame:r];
+        box.backgroundColor = [LC2UI.accentColor colorWithAlphaComponent:0.15];
+        box.layer.borderColor = LC2UI.accentColor.CGColor;
+        box.layer.borderWidth = 2;
+        box.layer.cornerRadius = 4;
+        box.userInteractionEnabled = NO;
+        [self.hitLayer addSubview:box];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [box removeFromSuperview];
+        });
+    }
+}
+
+@end

@@ -1,0 +1,7 @@
+build/
+build-host/
+*.o
+*.dylib
+.DS_Store
+xcuserdata/
+*.xcuserstate
