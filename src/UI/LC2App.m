@@ -108,8 +108,10 @@ static UIView *LC2FindFirstResponder(UIView *v);
         self.layer.shadowRadius = 12;
 
         UILabel *title = [LC2UI label:@"运行日志" size:14 color:UIColor.whiteColor bold:YES];
+        title.tag = 401;
         title.frame = CGRectMake(12, 8, 120, 28);
         title.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        title.userInteractionEnabled = YES;
         [self addSubview:title];
 
         UIButton *clear = [LC2UI button:@"清空" target:self action:@selector(onClear) bg:[LC2UI card]];
@@ -171,7 +173,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 #pragma mark - LC2App
 
-@interface LC2App () <LC2PanelDelegate>
+@interface LC2App () <LC2PanelDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, assign) BOOL installed;
 @property (nonatomic, strong) LC2OverlayWindow *overlayWindow;
 @property (nonatomic, strong) LC2RootView *rootView;
@@ -179,6 +181,8 @@ static UIView *LC2FindFirstResponder(UIView *v);
 @property (nonatomic, strong) UIView *ball;
 @property (nonatomic, strong) LC2PanelView *panel;
 @property (nonatomic, strong) LC2EditView *editView;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *editParents; // 进入子动作编辑时的父草稿栈
+@property (nonatomic, assign) NSInteger editTopIndex;
 @property (nonatomic, strong) LC2LogView *logView;
 @property (nonatomic, strong) LC2PickerView *picker;
 
@@ -260,6 +264,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
     self.logView.hidden = YES;
     __weak typeof(self) wself = self;
     self.logView.onClose = ^{ [wself showPanel]; };
+    [[self.logView viewWithTag:401] addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onCardDrag:)]];
     [self.rootView addSubview:self.logView];
 
     [self layoutOverlay];
@@ -407,8 +412,10 @@ static UIView *LC2FindFirstResponder(UIView *v);
     if (self.overlayWindow.hidden) self.overlayWindow.hidden = NO;
     [self closePickerAnimated:NO];
     [self closeEdit];
+    [self.editParents removeAllObjects];
     self.logView.hidden = YES;
     self.panel.hidden = NO;
+    self.cardPlaced = NO; // 每次打开都居中显示
     [self.rootView bringSubviewToFront:self.panel];
     [self.panel reload];
     [self layoutOverlay];
@@ -419,6 +426,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
     self.panel.hidden = YES;
     self.logView.hidden = YES;
     [self closeEdit];
+    [self.editParents removeAllObjects];
     self.cardPlaced = NO; // 下次弹出重新居中
     [self.overlayWindow restorePreviousKeyWindow];
 }
@@ -438,12 +446,18 @@ static UIView *LC2FindFirstResponder(UIView *v);
 #pragma mark - 面板拖动
 
 - (void)beginPanelDrag:(UIPanGestureRecognizer *)g {
+    [self onCardDrag:g];
+}
+
+// 拖动任意卡片（标题栏为手柄），自由移动；卡片下次打开重新居中
+- (void)onCardDrag:(UIPanGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateChanged && g.state != UIGestureRecognizerStateEnded) return;
+    UIView *card = g.view.superview;
+    if (!card) return;
     CGPoint tr = [g translationInView:self.rootView];
-    if (g.state == UIGestureRecognizerStateChanged) {
-        self.cardOrigin = CGPointMake(self.cardOrigin.x + tr.x, self.cardOrigin.y + tr.y);
-        [g setTranslation:CGPointZero inView:self.rootView];
-        self.panel.frame = [self cardRect];
-    }
+    [g setTranslation:CGPointZero inView:self.rootView];
+    self.cardOrigin = CGPointMake(self.cardOrigin.x + tr.x, self.cardOrigin.y + tr.y);
+    card.frame = [self cardRect];
 }
 
 #pragma mark - LC2PanelDelegate
@@ -492,9 +506,138 @@ static UIView *LC2FindFirstResponder(UIView *v);
 - (void)panelShowLog {
     self.panel.hidden = YES;
     self.logView.hidden = NO;
+    self.cardPlaced = NO; // 每次打开都居中显示
     self.logView.frame = [self cardRect];
     [self.logView reloadFromStore];
     [self.rootView bringSubviewToFront:self.logView];
+}
+
+#pragma mark - 脚本保存 / 导出 / 导入
+
+- (UIViewController *)topViewController {
+    UIViewController *vc = self.overlayWindow.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+- (void)panelSaveScript {
+    UIViewController *host = [self topViewController];
+    if (!host) return;
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *defName = [NSString stringWithFormat:@"脚本_%@", [df stringFromDate:[NSDate date]]];
+    [self.overlayWindow makeKeyWindow];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"保存脚本"
+                                                                 message:@"保存当前动作与引用的模板到本机脚本列表"
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = defName;
+        tf.placeholder = @"脚本名称";
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) ws = self;
+    __weak UIAlertController *wac = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        [ws.overlayWindow restorePreviousKeyWindow];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *name = wac.textFields.firstObject.text;
+        BOOL ok = [[LC2Store shared] saveScriptNamed:name];
+        if (ok) LC2Logf(@"[脚本] 已保存：%@（%lu 个动作）", name, (unsigned long)LC2Store.shared.config.actions.count);
+        else LC2Logf(@"[脚本] 保存失败：名称为空或写入失败");
+        [ws.overlayWindow restorePreviousKeyWindow];
+    }]];
+    [host presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)panelExportScript {
+    NSString *path = [[LC2Store shared] exportScriptFile];
+    if (!path) {
+        LC2Logf(@"[脚本] 导出失败：无法生成文件");
+        return;
+    }
+    LC2Logf(@"[脚本] 已导出：%@", path);
+    UIViewController *host = [self topViewController];
+    if (!host) return;
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+                                                                     applicationActivities:nil];
+    if (av.popoverPresentationController) {
+        av.popoverPresentationController.sourceView = host.view;
+        av.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
+    }
+    __weak typeof(self) ws = self;
+    [self.overlayWindow makeKeyWindow];
+    av.completionWithItemsHandler = ^(UIActivityType activityType, BOOL completed, NSArray *returnedItems, NSError *activityError) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws.overlayWindow restorePreviousKeyWindow]; });
+    };
+    [host presentViewController:av animated:YES completion:nil];
+}
+
+- (void)panelImportScript {
+    UIViewController *host = [self topViewController];
+    if (!host) return;
+    NSArray<NSString *> *saved = [[LC2Store shared] savedScriptNames];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"导入脚本"
+                                                                 message:saved.count ? @"选择已保存脚本，或从文件导入" : nil
+                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"从文件导入…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [ws presentDocumentPicker];
+    }]];
+    for (NSString *name in saved) {
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"已存：%@", name]
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            BOOL ok = [[LC2Store shared] loadScriptNamed:name];
+            if (ok) {
+                LC2Logf(@"[脚本] 已加载：%@（%lu 个动作）", name, (unsigned long)LC2Store.shared.config.actions.count);
+                [ws.panel reload];
+            } else {
+                LC2Logf(@"[脚本] 加载失败：%@", name);
+            }
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController) {
+        ac.popoverPresentationController.sourceView = host.view;
+        ac.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
+    }
+    [host presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentDocumentPicker {
+    UIViewController *host = [self topViewController];
+    if (!host) return;
+    UIDocumentPickerViewController *dp = [[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.json", @"public.plain-text", @"public.data"]
+                       inMode:UIDocumentPickerModeImport];
+    dp.delegate = self;
+    dp.allowsMultipleSelection = NO;
+    [self.overlayWindow makeKeyWindow];
+    [host presentViewController:dp animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    NSData *data = nil;
+    if (url) {
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        data = [NSData dataWithContentsOfURL:url];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+    }
+    NSString *err = nil;
+    BOOL ok = data && [[LC2Store shared] importScriptData:data error:&err];
+    if (ok) {
+        LC2Logf(@"[脚本] 已导入 %@（%lu 个动作）", url.lastPathComponent ?: @"", (unsigned long)LC2Store.shared.config.actions.count);
+        [self.panel reload];
+    } else {
+        LC2Logf(@"[脚本] 导入失败：%@", err ?: @"无法读取文件");
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self.overlayWindow restorePreviousKeyWindow]; });
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self.overlayWindow restorePreviousKeyWindow]; });
 }
 
 #pragma mark - 编辑卡
@@ -502,17 +645,30 @@ static UIView *LC2FindFirstResponder(UIView *v);
 - (void)presentEditForActionAtIndex:(NSInteger)index {
     NSMutableArray<LC2Action *> *arr = [LC2Store shared].config.actions;
     if (index < 0 || index >= (NSInteger)arr.count) return;
+    self.editTopIndex = index;
+    self.editParents = [NSMutableArray array];
+    [self presentEditWithDraft:[arr[index] copy]];
+}
 
+- (void)presentEditWithDraft:(LC2Action *)draft {
     [self closeEdit];
-    LC2EditView *ev = [[LC2EditView alloc] initWithAction:arr[index]
-                                                  atIndex:index
-                                               totalCount:(NSInteger)arr.count];
+    BOOL child = self.editParents.count > 0;
+    NSInteger total = child ? 0 : (NSInteger)LC2Store.shared.config.actions.count;
+    LC2EditView *ev = [[LC2EditView alloc] initWithAction:draft
+                                                  atIndex:child ? 0 : self.editTopIndex
+                                               totalCount:total];
+    if (child) [ev setAsChildEditor];
+    self.cardPlaced = NO; // 每次打开都居中显示
     ev.frame = [self cardRect];
     __weak typeof(self) ws = self;
-    ev.onDone = ^(LC2Action *saved) { [ws finishEdit:saved atIndex:index]; };
+    ev.onDone = ^(LC2Action *saved) { [ws finishEdit:saved]; };
     ev.onPickPoint = ^(LC2EditView *v) { [ws pickPointForEdit:v]; };
     ev.onPickTemplate = ^(LC2EditView *v) { [ws pickTemplateForEdit:v]; };
     ev.onPickRegion = ^(LC2EditView *v) { [ws pickRegionForEdit:v]; };
+    ev.onEditSuccessAction = ^(LC2EditView *v, NSInteger childIndex) { [ws openChildOfEdit:v index:childIndex]; };
+    UIView *title = [ev viewWithTag:301];
+    title.userInteractionEnabled = YES;
+    [title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onCardDrag:)]];
     self.editView = ev;
     self.panel.hidden = YES;
     self.logView.hidden = YES;
@@ -520,17 +676,34 @@ static UIView *LC2FindFirstResponder(UIView *v);
     [self.rootView bringSubviewToFront:ev];
 }
 
-- (void)finishEdit:(LC2Action *)saved atIndex:(NSInteger)index {
+- (void)openChildOfEdit:(LC2EditView *)view index:(NSInteger)childIndex {
+    LC2Action *parentDraft = [view currentDraft];
+    if (childIndex < 0 || childIndex >= (NSInteger)parentDraft.successActions.count) return;
+    LC2Action *child = [parentDraft.successActions[childIndex] copy];
+    [self.editParents addObject:@{@"draft": parentDraft, @"index": @(childIndex)}];
+    [self presentEditWithDraft:child];
+}
+
+- (void)finishEdit:(LC2Action *)saved {
+    if (self.editParents.count > 0) {
+        NSDictionary *frame = self.editParents.lastObject;
+        [self.editParents removeLastObject];
+        LC2Action *parent = frame[@"draft"];
+        NSInteger ci = [frame[@"index"] integerValue];
+        if (saved && ci >= 0 && ci < (NSInteger)parent.successActions.count) {
+            parent.successActions[ci] = [saved copy];
+        }
+        [self presentEditWithDraft:parent];
+        return;
+    }
     if (saved) {
         NSMutableArray<LC2Action *> *arr = [LC2Store shared].config.actions;
+        NSInteger index = self.editTopIndex;
         if (index >= 0 && index < (NSInteger)arr.count) arr[index] = [saved copy];
         else if (index >= (NSInteger)arr.count) [arr addObject:[saved copy]];
         [[LC2Store shared] save];
     }
-    self.editView.hidden = YES;
-    [self.editView removeFromSuperview];
-    self.editView = nil;
-    [self resetCardTransformsExcept:nil];
+    [self closeEdit];
     [self showPanel];
 }
 
@@ -580,7 +753,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
     __weak LC2EditView *wv = v;
     __weak typeof(self) ws = self;
     [self presentPickerMode:LC2PickerModeCrop
-                       hint:@"拖动框选要识别的图案（至少 8x8）"
+                       hint:@"拖动框选图案；可拖动选区移动、拖边角缩放，点「确定」"
                  completion:^(CGRect r) {
         UIImage *full = ws.captureImage;
         if (!full || r.size.width < 4 || r.size.height < 4) return;
@@ -598,7 +771,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
 - (void)pickRegionForEdit:(LC2EditView *)v {
     __weak LC2EditView *wv = v;
     [self presentPickerMode:LC2PickerModeRegion
-                       hint:@"拖动框选搜索区域；轻点=全屏"
+                       hint:@"拖动框选搜索区域；可拖动/缩放，轻点空白=全屏"
                  completion:^(CGRect r) { [wv applyRegionRect:r]; }];
 }
 

@@ -91,6 +91,17 @@
             if ([b isKindOfClass:[UIButton class]])
                 b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
         }
+        UIButton *saveScript = [LC2UI button:@"保存脚本" target:self action:@selector(onSaveScript) bg:[LC2UI card]];
+        saveScript.tag = 206; [self addSubview:saveScript];
+        UIButton *exportScript = [LC2UI button:@"导出脚本" target:self action:@selector(onExportScript) bg:[LC2UI card]];
+        exportScript.tag = 207; [self addSubview:exportScript];
+        UIButton *importScript = [LC2UI button:@"导入脚本" target:self action:@selector(onImportScript) bg:[LC2UI card]];
+        importScript.tag = 208; [self addSubview:importScript];
+        for (NSInteger t = 206; t <= 208; t++) {
+            UIButton *b = [self viewWithTag:t];
+            if ([b isKindOfClass:[UIButton class]])
+                b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        }
 
         _statusLabel = [LC2UI label:@"就绪" size:11 color:[UIColor colorWithWhite:0.75 alpha:1] bold:NO];
         _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -123,8 +134,8 @@
     _engineBtn.frame = CGRectMake(w - 196, 10, 52, 28);
 
     CGFloat y = 46;
-    // 底部控件区高度：按钮行 34 + 循环行 34 + 状态 18 + 启动 40 + 间距
-    CGFloat bottomH = 162;
+    // 底部控件区高度：按钮行 34 + 脚本行 34 + 循环行 34 + 状态 18 + 启动 40 + 间距
+    CGFloat bottomH = 200;
     _tableView.frame = CGRectMake(10, y, w - 20, MAX(60, h - bottomH - y));
 
     CGFloat by = CGRectGetMaxY(_tableView.frame) + 8;
@@ -138,7 +149,15 @@
         bx = CGRectGetMaxX(b.frame) + gap;
     }
 
-    CGFloat ly = by + 40;
+    CGFloat sy = by + 38;
+    NSInteger scriptBtns[3] = {206, 207, 208}; // 保存 导出 导入
+    CGFloat sbw = (w - 20 - 16) / 3.0;
+    for (int i = 0; i < 3; i++) {
+        UIView *b = [self viewWithTag:scriptBtns[i]];
+        b.frame = CGRectMake(10 + i * (sbw + 8), sy, sbw, 28);
+    }
+
+    CGFloat ly = sy + 36;
     _loopSeg.frame = CGRectMake(10, ly, (w - 20) * 0.52, 32);
     _countField.frame = CGRectMake(CGRectGetMaxX(_loopSeg.frame) + 6, ly, 44, 32);
     _intervalField.frame = CGRectMake(CGRectGetMaxX(_countField.frame) + 6, ly, w - CGRectGetMaxX(_countField.frame) - 16, 32);
@@ -201,6 +220,9 @@
 - (void)onAddPause { [self.delegate panelAddAction:LC2ActionTypePause]; }
 - (void)onAddStop { [self.delegate panelAddAction:LC2ActionTypeStop]; }
 - (void)onLog { [self.delegate panelShowLog]; }
+- (void)onSaveScript { [self.delegate panelSaveScript]; }
+- (void)onExportScript { [self.delegate panelExportScript]; }
+- (void)onImportScript { [self.delegate panelImportScript]; }
 
 - (void)onStartStop {
     [_countField resignFirstResponder];

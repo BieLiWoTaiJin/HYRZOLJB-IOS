@@ -11,6 +11,9 @@
 - (void)panelAddAction:(LC2ActionType)type;
 - (void)panelEditActionAtIndex:(NSInteger)index;
 - (void)panelShowLog;
+- (void)panelSaveScript;
+- (void)panelExportScript;
+- (void)panelImportScript;
 @end
 
 @interface LC2PanelView : UIView <UITableViewDataSource, UITableViewDelegate>

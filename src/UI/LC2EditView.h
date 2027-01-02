@@ -12,12 +12,16 @@
 @property (nonatomic, copy) void (^onPickPoint)(LC2EditView *view);
 @property (nonatomic, copy) void (^onPickTemplate)(LC2EditView *view);
 @property (nonatomic, copy) void (^onPickRegion)(LC2EditView *view);
+@property (nonatomic, copy) void (^onEditSuccessAction)(LC2EditView *view, NSInteger childIndex);
 
 @property (nonatomic, readonly) LC2Action *draft;
 
 - (instancetype)initWithAction:(LC2Action *)action
                       atIndex:(NSInteger)index
                     totalCount:(NSInteger)total;
+- (void)setAsChildEditor;
+- (LC2Action *)currentDraft;
+- (void)rebuildContent;
 - (void)applyPickedPoint:(CGPoint)p;
 - (void)applyTemplateName:(NSString *)name;
 - (void)applyRegionRect:(CGRect)r;

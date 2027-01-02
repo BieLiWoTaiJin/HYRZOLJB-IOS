@@ -18,4 +18,12 @@
 - (UIImage *)templateImageForName:(NSString *)name;
 - (BOOL)saveTemplateImage:(UIImage *)img name:(NSString **)outName;
 - (void)deleteTemplate:(NSString *)name;
+
+// 脚本：JSON = 配置 + 引用到的模板（base64）
+- (NSString *)scriptsDir;
+- (NSArray<NSString *> *)savedScriptNames;
+- (BOOL)saveScriptNamed:(NSString *)name;
+- (BOOL)loadScriptNamed:(NSString *)name;
+- (NSString *)exportScriptFile;
+- (BOOL)importScriptData:(NSData *)data error:(NSString **)errorOut;
 @end

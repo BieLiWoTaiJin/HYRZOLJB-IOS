@@ -45,6 +45,7 @@ static BOOL LC2B(id v, BOOL fallback) {
         _maxRetries = 0;
         _successOp = LC2FindSuccessOpTap;
         _failureOp = LC2FindFailureOpSkip;
+        _successActions = [NSMutableArray array];
         _pauseMs = 1000;
         _postDelayMs = 0;
     }
@@ -66,6 +67,8 @@ static BOOL LC2B(id v, BOOL fallback) {
     a.maxRetries = self.maxRetries;
     a.successOp = self.successOp;
     a.failureOp = self.failureOp;
+    a.successActions = [NSMutableArray array];
+    for (LC2Action *c in self.successActions) [a.successActions addObject:[c copy]];
     a.pauseMs = self.pauseMs;
     a.postDelayMs = self.postDelayMs;
     return a;
@@ -86,6 +89,7 @@ static BOOL LC2B(id v, BOOL fallback) {
     [c encodeInteger:self.maxRetries forKey:@"maxRetries"];
     [c encodeInteger:self.successOp forKey:@"successOp"];
     [c encodeInteger:self.failureOp forKey:@"failureOp"];
+    [c encodeObject:self.successActions forKey:@"successActions"];
     [c encodeInteger:self.pauseMs forKey:@"pauseMs"];
     [c encodeInteger:self.postDelayMs forKey:@"postDelayMs"];
 }
@@ -106,6 +110,12 @@ static BOOL LC2B(id v, BOOL fallback) {
         _maxRetries = [c decodeIntegerForKey:@"maxRetries"];
         _successOp = (LC2FindSuccessOp)[c decodeIntegerForKey:@"successOp"];
         _failureOp = (LC2FindFailureOp)[c decodeIntegerForKey:@"failureOp"];
+        NSSet *sset = [NSSet setWithObjects:[NSArray class], [LC2Action class], nil];
+        NSArray *sa = [c decodeObjectOfClasses:sset forKey:@"successActions"];
+        _successActions = [NSMutableArray array];
+        if ([sa isKindOfClass:[NSArray class]]) {
+            for (id item in sa) if ([item isKindOfClass:[LC2Action class]]) [_successActions addObject:item];
+        }
         _pauseMs = MAX(0, [c decodeIntegerForKey:@"pauseMs"]);
         _postDelayMs = [c decodeIntegerForKey:@"postDelayMs"];
     }
@@ -129,6 +139,7 @@ static BOOL LC2B(id v, BOOL fallback) {
         @"maxRetries": @(self.maxRetries),
         @"successOp": @(self.successOp),
         @"failureOp": @(self.failureOp),
+        @"successActions": [self.successActions valueForKey:@"toDict"] ?: @[],
         @"pauseMs": @(self.pauseMs),
         @"postDelayMs": @(self.postDelayMs),
     };
@@ -153,6 +164,14 @@ static BOOL LC2B(id v, BOOL fallback) {
     a.maxRetries = MAX(0, LC2I(d[@"maxRetries"], 0));
     a.successOp = (LC2FindSuccessOp)LC2I(d[@"successOp"], 0);
     a.failureOp = (LC2FindFailureOp)LC2I(d[@"failureOp"], 0);
+    a.successActions = [NSMutableArray array];
+    id sa = d[@"successActions"];
+    if ([sa isKindOfClass:[NSArray class]]) {
+        for (id item in sa) {
+            LC2Action *c = [LC2Action fromDict:item];
+            if (c) [a.successActions addObject:c];
+        }
+    }
     a.pauseMs = MAX(0, LC2I(d[@"pauseMs"], 1000));
     a.postDelayMs = MAX(0, LC2I(d[@"postDelayMs"], 0));
     return a;
@@ -173,8 +192,9 @@ static BOOL LC2B(id v, BOOL fallback) {
         NSString *succ = self.successOp == LC2FindSuccessOpContinue ? @"不点击" :
                          (self.successOp == LC2FindSuccessOpStop ? @"中断" : @"点击");
         NSString *fail = self.failureOp == LC2FindFailureOpStop ? @"中断" : @"跳过";
-        return [NSString stringWithFormat:@"模板 %@  相似度 %.0f%%  成功:%@ 失败:%@",
-                tn, self.threshold * 100.0, succ, fail];
+        NSString *extra = self.successActions.count ? [NSString stringWithFormat:@"  成功动作 %ld 个", (long)self.successActions.count] : @"";
+        return [NSString stringWithFormat:@"模板 %@  相似度 %.0f%%  成功:%@ 失败:%@%@",
+                tn, self.threshold * 100.0, succ, fail, extra];
     }
     if (self.type == LC2ActionTypePause) {
         return [NSString stringWithFormat:@"等待 %ldms", (long)self.pauseMs];

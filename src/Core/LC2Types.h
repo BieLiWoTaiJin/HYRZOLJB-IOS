@@ -41,6 +41,7 @@ typedef NS_ENUM(NSInteger, LC2FindFailureOp) {
 @property (nonatomic, assign) NSInteger maxRetries;    // 0=无限，直到超时/停止
 @property (nonatomic, assign) LC2FindSuccessOp successOp;
 @property (nonatomic, assign) LC2FindFailureOp failureOp;
+@property (nonatomic, strong) NSMutableArray<LC2Action *> *successActions; // 识图成功后依次执行的子动作
 
 // pause
 @property (nonatomic, assign) NSInteger pauseMs;

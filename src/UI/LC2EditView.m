@@ -6,6 +6,7 @@
 #import "LC2UI.h"
 #import "LC2Store.h"
 #import "LC2Runner.h"
+#import "LC2Screen.h"
 
 @interface LC2EditView () <UITextFieldDelegate>
 @property (nonatomic, strong) LC2Action *draft;
@@ -192,6 +193,37 @@
         [rFail addSubview:_failureSeg];
         [_findRows addObject:rFail];
 
+        // 识图成功后动作列表
+        UIView *rSuccOps = [self containerAtY:&y height:38];
+        UILabel *succLbl = [LC2UI label:[NSString stringWithFormat:@"成功后动作 (%lu)",
+                                          (unsigned long)_draft.successActions.count]
+                                   size:12 color:[UIColor colorWithWhite:0.85 alpha:1] bold:NO];
+        succLbl.tag = 999;
+        succLbl.frame = CGRectMake(12, 3, 160, 24);
+        [rSuccOps addSubview:succLbl];
+        UIButton *addSucc = [LC2UI button:@"+ 添加动作" target:self action:@selector(onAddSuccessAction) bg:[LC2UI accent]];
+        addSucc.tag = 350;
+        addSucc.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+        [rSuccOps addSubview:addSucc];
+        [_findRows addObject:rSuccOps];
+        for (NSUInteger i = 0; i < _draft.successActions.count; i++) {
+            LC2Action *c = _draft.successActions[i];
+            UIView *r = [self containerAtY:&y height:38];
+            UIButton *edit = [LC2UI button:[NSString stringWithFormat:@"↳ %lu. %@ (%@)",
+                                            (unsigned long)(i + 1), c.name.length ? c.name : c.typeLabel, c.typeLabel]
+                                    target:self action:@selector(onEditSuccessRow:) bg:[LC2UI card]];
+            edit.tag = 1000 + (NSInteger)i;
+            edit.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+            edit.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+            [r addSubview:edit];
+            UIButton *del = [LC2UI button:@"删" target:self action:@selector(onDeleteSuccessRow:)
+                                       bg:[UIColor colorWithRed:0.55 green:0.18 blue:0.18 alpha:1]];
+            del.tag = 2000 + (NSInteger)i;
+            del.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+            [r addSubview:del];
+            [_findRows addObject:r];
+        }
+
         UIView *rTest = [self containerAtY:&y height:40];
         UIButton *test = [LC2UI button:@"▶ 测试识图（单次，不点击）" target:self action:@selector(onTestFind) bg:[LC2UI accent]];
         test.tag = 338;
@@ -297,6 +329,9 @@
             }
             if (c.tag == 337 || c.tag == 338) c.frame = CGRectMake(12, 4, sw - 24, 32);
             if (c.tag == 339) c.frame = CGRectMake(12, 4, sw - 24, 38);
+            if (c.tag == 350) c.frame = CGRectMake(sw - 12 - 92, 4, 92, 30);
+            if (c.tag >= 1000 && c.tag < 2000) c.frame = CGRectMake(8, 4, sw - 64, 30);
+            if (c.tag >= 2000 && c.tag < 3000) c.frame = CGRectMake(sw - 8 - 44, 4, 44, 30);
         }
     }
     // 底部操作行三按钮
@@ -357,6 +392,104 @@
     UIImage *img = [[LC2Store shared] templateImageForName:_draft.templateName];
     _thumbView.image = img;
     _tplNameLabel.text = _draft.templateName.length ? _draft.templateName : @"未选模板";
+}
+
+#pragma mark - 成功后动作
+
+- (void)setAsChildEditor {
+    UIView *ops = [self viewWithTag:341].superview;
+    if (ops) [ops removeFromSuperview];
+    [self setNeedsLayout];
+}
+
+- (void)rebuildContent {
+    for (UIView *v in self.scroll.subviews) [v removeFromSuperview];
+    [self buildContent];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+- (LC2Action *)currentDraft {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    return [_draft copy];
+}
+
+- (void)appendSuccessActionOfType:(LC2ActionType)type {
+    LC2Action *a = [[LC2Action alloc] init];
+    NSInteger n = (NSInteger)_draft.successActions.count + 1;
+    a.type = type;
+    if (type == LC2ActionTypeTap) {
+        CGSize sz = [LC2Screen pointSize];
+        a.name = [NSString stringWithFormat:@"点按 %ld", (long)n];
+        a.tapPoint = CGPointMake(sz.width / 2.0, sz.height / 2.0);
+        a.holdMs = 60;
+    } else if (type == LC2ActionTypePause) {
+        a.name = [NSString stringWithFormat:@"暂停 %ld", (long)n];
+        a.pauseMs = 1000;
+    } else if (type == LC2ActionTypeStop) {
+        a.name = [NSString stringWithFormat:@"中断 %ld", (long)n];
+    } else {
+        a.name = [NSString stringWithFormat:@"识图 %ld", (long)n];
+        a.templateName = @"";
+        a.threshold = 0.82;
+        a.timeoutMs = 5000;
+        a.retryIntervalMs = 200;
+        a.maxRetries = 0;
+        a.holdMs = 60;
+        a.searchRect = CGRectZero;
+        a.successOp = LC2FindSuccessOpTap;
+        a.failureOp = LC2FindFailureOpSkip;
+    }
+    [_draft.successActions addObject:a];
+    [self rebuildContent];
+}
+
+- (void)onAddSuccessAction {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    UIViewController *host = [self topViewController];
+    if (!host) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"添加成功后动作"
+                                                                 message:nil
+                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *types = @[@(LC2ActionTypeTap), @(LC2ActionTypeFindTap),
+                                   @(LC2ActionTypePause), @(LC2ActionTypeStop)];
+    NSArray<NSString *> *titles = @[@"点按", @"识图", @"暂停", @"中断"];
+    __weak typeof(self) ws = self;
+    for (NSUInteger i = 0; i < types.count; i++) {
+        LC2ActionType ty = (LC2ActionType)types[i].integerValue;
+        [ac addAction:[UIAlertAction actionWithTitle:titles[i] style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *act) {
+            __strong typeof(ws) s = ws;
+            if (s) [s appendSuccessActionOfType:ty];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController) {
+        ac.popoverPresentationController.sourceView = self;
+        ac.popoverPresentationController.sourceRect = self.bounds;
+    }
+    [host presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onEditSuccessRow:(UIButton *)b {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    NSInteger i = b.tag - 1000;
+    if (i >= 0 && i < (NSInteger)_draft.successActions.count && self.onEditSuccessAction) {
+        self.onEditSuccessAction(self, i);
+    }
+}
+
+- (void)onDeleteSuccessRow:(UIButton *)b {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    NSInteger i = b.tag - 2000;
+    if (i >= 0 && i < (NSInteger)_draft.successActions.count) {
+        [_draft.successActions removeObjectAtIndex:i];
+        [self rebuildContent];
+    }
 }
 
 #pragma mark - 事件
