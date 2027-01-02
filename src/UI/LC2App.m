@@ -205,6 +205,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
     [self createOverlay];
     [[LC2Touch shared] prewarm];
 
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onRunnerState:) name:LC2RunnerStateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onTouchVisual:) name:LC2TouchVisualNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onHit:) name:LC2HitNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onTextBegin:) name:UITextFieldTextDidBeginEditingNotification object:nil];
@@ -288,6 +289,8 @@ static UIView *LC2FindFirstResponder(UIView *v);
     lp.minimumPressDuration = 0.45;
     lp.allowableMovement = 12;
     [ball addGestureRecognizer:lp];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onBallTap:)];
+    [ball addGestureRecognizer:tap];
     self.ball = ball;
     [self.rootView addSubview:ball];
 }
@@ -370,6 +373,22 @@ static UIView *LC2FindFirstResponder(UIView *v);
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (self.panel.hidden && self.logView.hidden && !self.editView) [self showPanel];
     else [self hideCards];
+}
+
+- (void)onBallTap:(UITapGestureRecognizer *)g {
+    if (LC2Runner.shared.isRunning) {
+        [LC2Runner.shared stop];
+        LC2Logf(@"已请求停止");
+    }
+}
+
+- (void)onRunnerState:(NSNotification *)n {
+    BOOL running = [n.userInfo[@"running"] boolValue];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.ball.backgroundColor = running
+            ? [UIColor colorWithRed:0.85 green:0.25 blue:0.22 alpha:0.95]
+            : [UIColor colorWithRed:0.23 green:0.51 blue:0.96 alpha:0.92];
+    });
 }
 
 - (void)showPanel {

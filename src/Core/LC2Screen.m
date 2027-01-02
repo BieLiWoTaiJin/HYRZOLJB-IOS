@@ -75,6 +75,9 @@ static void LC2EnsureOverlayTable(void) {
 
 + (BOOL)isLCLauncherWindow:(UIWindow *)w {
     if (!w) return NO;
+    // LC 的穿透/启动器包装窗口（如 LCOrbitPassThroughWindow，整屏黑色，不含游戏画面）。
+    NSString *wc = NSStringFromClass(w.class) ?: @"";
+    if ([wc containsString:@"LCOrbit"] || [wc containsString:@"PassThrough"] || [wc containsString:@"LiveContainer"]) return YES;
     NSString *rc = NSStringFromClass(w.rootViewController.class) ?: @"";
     if ([rc containsString:@"LCTabView"]) return YES;
     // 根 VC 名为 LC 模块内的 SwiftUI HostingController 时也视为启动器窗口。
