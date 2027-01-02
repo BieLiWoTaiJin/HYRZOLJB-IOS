@@ -581,8 +581,10 @@ static UIView *LC2FindFirstResponder(UIView *v);
                                                                  message:saved.count ? @"选择已保存脚本，或从文件导入" : nil
                                                           preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) ws = self;
+    [self.overlayWindow makeKeyWindow];
     [ac addAction:[UIAlertAction actionWithTitle:@"从文件导入…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [ws presentDocumentPicker];
+        UIViewController *h = [ws topViewController];
+        [h dismissViewControllerAnimated:YES completion:^{ [ws presentDocumentPicker]; }];
     }]];
     for (NSString *name in saved) {
         [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"已存：%@", name]
@@ -595,9 +597,12 @@ static UIView *LC2FindFirstResponder(UIView *v);
             } else {
                 LC2Logf(@"[脚本] 加载失败：%@", name);
             }
+            [ws.overlayWindow restorePreviousKeyWindow];
         }]];
     }
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        [ws.overlayWindow restorePreviousKeyWindow];
+    }]];
     if (ac.popoverPresentationController) {
         ac.popoverPresentationController.sourceView = host.view;
         ac.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
