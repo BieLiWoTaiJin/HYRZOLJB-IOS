@@ -79,6 +79,77 @@
     }
 }
 
+#pragma mark - 单独测试
+
+- (void)testTapAt:(CGPoint)point holdMs:(NSInteger)holdMs completion:(void (^)(NSString *))completion {
+    if (self.running) {
+        if (completion) completion(@"运行中，无法测试");
+        return;
+    }
+    LC2Logf(@"[测试] 点击 (%.0f, %.0f) 按住 %ldms", point.x, point.y, (long)holdMs);
+    dispatch_async(self.queue, ^{
+        @autoreleasepool {
+            [LC2Touch.shared tapAt:point holdMs:holdMs];
+            CGRect r = CGRectMake(point.x - 18, point.y - 18, 36, 36);
+            [self postHitRects:@[[NSValue valueWithCGRect:r]]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(@"已发送测试点击");
+            });
+        }
+    });
+}
+
+- (void)testFindAction:(LC2Action *)action completion:(void (^)(NSString *))completion {
+    if (self.running) {
+        if (completion) completion(@"运行中，无法测试");
+        return;
+    }
+    LC2Action *a = [action copy];
+    if (!a.templateName.length) {
+        LC2Logf(@"[测试] 识图：未选择模板");
+        if (completion) completion(@"未选择模板");
+        return;
+    }
+    dispatch_async(self.queue, ^{
+        @autoreleasepool {
+            UIImage *tpl = [[LC2Store shared] templateImageForName:a.templateName];
+            if (!tpl) {
+                LC2Logf(@"[测试] 识图：模板不存在（%@）", a.templateName);
+                dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(@"模板不存在"); });
+                return;
+            }
+            NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
+            UIImage *screen = [LC2Screen capture];
+            NSTimeInterval ms = (NSProcessInfo.processInfo.systemUptime - t0) * 1000.0;
+            if (!screen) {
+                LC2Logf(@"[测试] 识图失败：截图为空");
+                dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(@"截图失败"); });
+                return;
+            }
+            CGSize sz = [LC2Screen pointSize];
+            LC2MatchResult *m = [LC2Matcher matchInImage:screen
+                                              templImage:tpl
+                                               threshold:a.threshold
+                                              searchRect:a.searchRect
+                                        screenPointSize:sz];
+            ms = (NSProcessInfo.processInfo.systemUptime - t0) * 1000.0;
+            NSString *msg = nil;
+            if (m && m.found) {
+                msg = [NSString stringWithFormat:@"命中 (%.0f, %.0f) 相似度 %.0f%% 用时 %.0fms",
+                       m.center.x, m.center.y, m.score * 100.0, ms];
+                [self postHitRects:@[[NSValue valueWithCGRect:m.rect]]];
+            } else {
+                msg = [NSString stringWithFormat:@"未命中（得分 %.2f / 阈值 %.2f）用时 %.0fms",
+                       m ? m.score : 0, a.threshold, ms];
+            }
+            LC2Logf(@"[测试] 识图%@", msg);
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(msg); });
+        }
+    });
+}
+
+#pragma mark - 执行
+
 - (LC2Config *)snapshotConfig {
     __block LC2Config *cfg = nil;
     if ([NSThread isMainThread]) {

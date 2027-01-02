@@ -184,6 +184,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 @property (nonatomic, assign) BOOL ballPlaced;
 @property (nonatomic, assign) BOOL cardPlaced;
+@property (nonatomic, assign) BOOL panelCollapsedForRun;
 @property (nonatomic, assign) CGPoint cardOrigin;
 @property (nonatomic, strong) UIImage *captureImage;
 @end
@@ -388,6 +389,16 @@ static UIView *LC2FindFirstResponder(UIView *v);
         self.ball.backgroundColor = running
             ? [UIColor colorWithRed:0.85 green:0.25 blue:0.22 alpha:0.95]
             : [UIColor colorWithRed:0.23 green:0.51 blue:0.96 alpha:0.92];
+        if (running) {
+            // 开始运行时自动收起面板/编辑/日志，只保留悬浮球
+            if (!self.panel.hidden || self.editView || !self.logView.hidden) {
+                self.panelCollapsedForRun = YES;
+                [self hideCards];
+            }
+        } else if (self.panelCollapsedForRun) {
+            self.panelCollapsedForRun = NO;
+            [self showPanel];
+        }
     });
 }
 

@@ -5,6 +5,7 @@
 #import "LC2EditView.h"
 #import "LC2UI.h"
 #import "LC2Store.h"
+#import "LC2Runner.h"
 
 @interface LC2EditView () <UITextFieldDelegate>
 @property (nonatomic, strong) LC2Action *draft;
@@ -24,6 +25,7 @@
 @property (nonatomic, strong) UILabel *thresholdLabel;
 @property (nonatomic, strong) UIImageView *thumbView;
 @property (nonatomic, strong) UILabel *tplNameLabel;
+@property (nonatomic, strong) UILabel *testLabel;
 
 @property (nonatomic, strong) NSMutableArray<UIView *> *tapRows;
 @property (nonatomic, strong) NSMutableArray<UIView *> *findRows;
@@ -104,6 +106,11 @@
         pick.tag = 331;
         [r2 addSubview:pick];
         [_tapRows addObject:r2];
+
+        UIView *rTest = [self containerAtY:&y height:40];
+        UIButton *test = [LC2UI button:@"▶ 测试点击（按当前坐标）" target:self action:@selector(onTestTap) bg:[LC2UI accent]];
+        test.tag = 337;
+        [rTest addSubview:test];
     } else {
         UIView *rThumb = [self containerAtY:&y height:86];
         _thumbView = [[UIImageView alloc] initWithFrame:CGRectMake(12, 4, 120, 76)];
@@ -163,7 +170,18 @@
         [self attachLabel:@"最大重试" to:rt3];
         _maxRetryField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.maxRetries] to:rt3 kb:UIKeyboardTypeNumberPad];
         [_findRows addObject:rt3];
+
+        UIView *rTest = [self containerAtY:&y height:40];
+        UIButton *test = [LC2UI button:@"▶ 测试识图（单次，不点击）" target:self action:@selector(onTestFind) bg:[LC2UI accent]];
+        test.tag = 338;
+        [rTest addSubview:test];
     }
+
+    UIView *rResult = [self containerAtY:&y height:46];
+    _testLabel = [LC2UI label:@"测试结果会显示在这里" size:11 color:[UIColor colorWithWhite:0.8 alpha:1] bold:NO];
+    _testLabel.tag = 339;
+    _testLabel.numberOfLines = 2;
+    [rResult addSubview:_testLabel];
 
     UIView *rh = [self containerAtY:&y];
     [self attachLabel:@"按住 ms" to:rh];
@@ -237,6 +255,8 @@
                 [((UIButton *)c) setTitle:(CGRectIsEmpty(_draft.searchRect) ? @"全屏（点按改局部）" : @"局部区域（点按重设）") forState:UIControlStateNormal];
                 c.frame = CGRectMake(114, 2, sw - 126, 28);
             }
+            if (c.tag == 337 || c.tag == 338) c.frame = CGRectMake(12, 4, sw - 24, 32);
+            if (c.tag == 339) c.frame = CGRectMake(12, 4, sw - 24, 38);
         }
     }
     // 底部操作行三按钮
@@ -321,6 +341,28 @@
 - (void)onCancel {
     [self endEditing:YES];
     if (self.onDone) self.onDone(nil);
+}
+
+- (void)onTestTap {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    _testLabel.text = @"正在测试点击…";
+    __weak typeof(self) ws = self;
+    [LC2Runner.shared testTapAt:_draft.tapPoint holdMs:_draft.holdMs completion:^(NSString *summary) {
+        __strong typeof(ws) s = ws;
+        if (s) s.testLabel.text = summary;
+    }];
+}
+
+- (void)onTestFind {
+    [self endEditing:YES];
+    [self syncDraftFromFields];
+    _testLabel.text = @"正在识别…";
+    __weak typeof(self) ws = self;
+    [LC2Runner.shared testFindAction:_draft completion:^(NSString *summary) {
+        __strong typeof(ws) s = ws;
+        if (s) s.testLabel.text = summary;
+    }];
 }
 
 - (void)onPickCoord {
