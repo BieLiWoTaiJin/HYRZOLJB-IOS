@@ -57,6 +57,13 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 - (BOOL)canBecomeKeyWindow { return YES; }
 
+// 空白处（含根视图自身）返回 nil，让触摸继续落到下面的游戏窗口。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == self || v == self.rootViewController.view) return nil;
+    return v;
+}
+
 - (void)makeKeyWindow {
     if (!self.isKeyWindow) {
         UIWindow *mainWin = [LC2Screen targetWindow];
@@ -277,6 +284,10 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onBallPan:)];
     [ball addGestureRecognizer:pan];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onBallLongPress:)];
+    lp.minimumPressDuration = 0.45;
+    lp.allowableMovement = 12;
+    [ball addGestureRecognizer:lp];
     self.ball = ball;
     [self.rootView addSubview:ball];
 }
@@ -298,8 +309,8 @@ static UIView *LC2FindFirstResponder(UIView *v);
 - (CGRect)cardRect {
     CGFloat W = self.rootView.bounds.size.width;
     CGFloat H = self.rootView.bounds.size.height;
-    CGFloat cw = MIN(340, W - 16);
-    CGFloat ch = MIN(470, H - 24);
+    CGFloat cw = MIN(300, W - 16);
+    CGFloat ch = MIN(430, H - 24);
     if (!self.cardPlaced) {
         self.cardOrigin = CGPointMake(W - cw - 8, MAX(8, (H - ch) / 2.0));
         self.cardPlaced = YES;
@@ -348,13 +359,17 @@ static UIView *LC2FindFirstResponder(UIView *v);
         ball.frame = f;
         [g setTranslation:CGPointZero inView:self.rootView];
     } else if (g.state == UIGestureRecognizerStateEnded) {
+        // 轻点（未拖动）：运行中即停止；空闲时不动作，长按才开关面板
         if (fabs(tr.x) < 6 && fabs(tr.y) < 6) {
-            if (self.panel.hidden) [self showPanel];
-            else [self hideCards];
+            if (LC2Runner.shared.isRunning) [LC2Runner.shared stop];
         }
-    } else if (g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
-        // 无操作
     }
+}
+
+- (void)onBallLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    if (self.panel.hidden && self.logView.hidden && !self.editView) [self showPanel];
+    else [self hideCards];
 }
 
 - (void)showPanel {

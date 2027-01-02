@@ -234,6 +234,55 @@ static void LC2EnsureOverlayTable(void) {
     return w ? w.bounds.size : UIScreen.mainScreen.bounds.size;
 }
 
+// 平均亮度（0~255）：用于识别“返回 YES 但内容全黑”的截图。
+static CGFloat LC2LumaOfImage(UIImage *img) {
+    if (!img || !img.CGImage) return 0;
+    CGImageRef cg = img.CGImage;
+    if (CGImageGetWidth(cg) == 0 || CGImageGetHeight(cg) == 0) return 0;
+    uint8_t px[16 * 16 * 4];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 16, 16, 8, 16 * 4, cs,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return 0;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 16, 16), cg);
+    CGContextRelease(ctx);
+    double sum = 0;
+    for (int i = 0; i < 16 * 16; i++) {
+        sum += 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+    }
+    return (CGFloat)(sum / (16 * 16));
+}
+
+static UIImage *LC2RenderImage(CGSize bounds, CGFloat scale, void (^draw)(CGContextRef ctx)) {
+    if (bounds.size.width < 1 || bounds.size.height < 1) return nil;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+    fmt.scale = scale > 0 ? scale : 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:bounds format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
+        @try { draw(rctx.CGContext); } @catch (__unused NSException *e) {}
+    }];
+}
+
+// style: 0=drawViewHierarchy YES, 1=drawViewHierarchy NO, 2=layer renderInContext
++ (UIImage *)imageOfWindow:(UIWindow *)w style:(NSInteger)style {
+    if (!w) return nil;
+    CGRect bounds = w.bounds;
+    CGFloat scale = w.screen.scale > 0 ? w.screen.scale : UIScreen.mainScreen.scale;
+    if (style == 0 || style == 1) {
+        BOOL after = (style == 0);
+        return LC2RenderImage(bounds, scale, ^(CGContextRef ctx) {
+            BOOL ok = [w drawViewHierarchyInRect:bounds afterScreenUpdates:after];
+            if (!ok) [w.layer renderInContext:ctx];
+        });
+    }
+    return LC2RenderImage(bounds, scale, ^(CGContextRef ctx) {
+        [w.layer renderInContext:ctx];
+    });
+}
+
 + (UIImage *)capture {
     __block UIImage *result = nil;
     void (^work)(void) = ^{
@@ -243,20 +292,65 @@ static void LC2EnsureOverlayTable(void) {
                 LC2Logf(@"截图失败：找不到目标窗口");
                 return;
             }
-            CGRect bounds = w.bounds;
-            if (bounds.size.width < 1 || bounds.size.height < 1) return;
+            CGFloat scale = w.screen.scale > 0 ? w.screen.scale : UIScreen.mainScreen.scale;
+            UIImage *best = nil;
+            CGFloat bestLuma = -1;
+            NSString *via = @"none";
 
-            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-            fmt.scale = w.screen.scale > 0 ? w.screen.scale : UIScreen.mainScreen.scale;
-            fmt.opaque = YES;
+            // 依次尝试：afterScreenUpdates:YES -> NO -> 仅 layer 渲染；亮度 >= 3 即视为有效画面
+            for (NSInteger style = 0; style <= 2; style++) {
+                UIImage *img = [self imageOfWindow:w style:style];
+                if (!img) continue;
+                CGFloat l = LC2LumaOfImage(img);
+                if (l > bestLuma) {
+                    best = img; bestLuma = l;
+                    via = style == 0 ? @"drawYES" : (style == 1 ? @"drawNO" : @"layer");
+                }
+                if (l >= 3.0) break;
+            }
 
-            UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithBounds:bounds format:fmt];
-            UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-                BOOL ok = [w drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
-                if (!ok) [w.layer renderInContext:ctx.CGContext];
-            }];
-            result = img;
+            // 仍全黑：尝试系统快照视图（可拿到由渲染服务器合成的内容，含 Metal）
+            if (bestLuma < 3.0) {
+                UIView *snap = nil;
+                @try { snap = [w snapshotViewAfterScreenUpdates:YES]; } @catch (__unused NSException *e) {}
+                if (snap) {
+                    snap.frame = w.bounds;
+                    [snap layoutIfNeeded];
+                    CGRect bounds = w.bounds;
+                    UIImage *img = LC2RenderImage(bounds, scale, ^(CGContextRef ctx) {
+                        [snap.layer renderInContext:ctx];
+                    });
+                    CGFloat l = LC2LumaOfImage(img);
+                    if (l > bestLuma) { best = img; bestLuma = l; via = @"snapshotView"; }
+                }
+            }
+
+            // 仍全黑：扫描其它候选窗口（防止目标窗口选错或游戏渲染在别的窗口）
+            if (bestLuma < 3.0) {
+                for (UIWindow *cand in [self allCandidateWindows]) {
+                    if (cand == w || ![self isBasicValidWindow:cand]) continue;
+                    UIImage *img = [self imageOfWindow:cand style:0];
+                    if (!img) continue;
+                    CGFloat l = LC2LumaOfImage(img);
+                    if (l > bestLuma) {
+                        best = img; bestLuma = l;
+                        via = [NSString stringWithFormat:@"other:%@", NSStringFromClass(cand.class)];
+                    }
+                    if (l >= 3.0) break;
+                }
+            }
+
+            // 日志：前 2 次总记录；黑屏最多记录 4 次，避免识图重试刷屏
+            static NSInteger sCapLog = 0;
+            static NSInteger sBlackLog = 0;
+            if (sCapLog < 2 || (bestLuma < 3.0 && sBlackLog < 4)) {
+                if (bestLuma < 3.0) sBlackLog++;
+                sCapLog++;
+                LC2Logf(@"[capture] win=%@ %.0fx%.0f luma=%.1f via=%@",
+                        NSStringFromClass(w.class),
+                        w.bounds.size.width, w.bounds.size.height, bestLuma, via);
+            }
+            result = best;
         }
     };
     if ([NSThread isMainThread]) work();
