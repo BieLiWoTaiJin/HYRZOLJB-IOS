@@ -255,7 +255,7 @@ static CGFloat LC2LumaOfImage(UIImage *img) {
     return (CGFloat)(sum / (16 * 16));
 }
 
-static UIImage *LC2RenderImage(CGSize bounds, CGFloat scale, void (^draw)(CGContextRef ctx)) {
+static UIImage *LC2RenderImage(CGRect bounds, CGFloat scale, void (^draw)(CGContextRef ctx)) {
     if (bounds.size.width < 1 || bounds.size.height < 1) return nil;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
     fmt.scale = scale > 0 ? scale : 1.0;
