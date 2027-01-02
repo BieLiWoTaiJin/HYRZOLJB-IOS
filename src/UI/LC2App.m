@@ -20,6 +20,10 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 #pragma mark - 可穿透根视图
 
+@interface UIWindow (LC2PrivateOrder)
+- (void)orderFrontRegardless;
+@end
+
 @interface LC2RootView : UIView
 @end
 @implementation LC2RootView
@@ -304,9 +308,11 @@ static UIView *LC2FindFirstResponder(UIView *v);
         self.cardOrigin = CGPointMake(W - cw - 8, MAX(8, (H - ch) / 2.0));
         self.cardPlaced = YES;
     }
-    self.cardOrigin.x = MIN(MAX(8, self.cardOrigin.x), MAX(8, W - cw - 8));
-    self.cardOrigin.y = MIN(MAX(8, self.cardOrigin.y), MAX(8, H - ch - 8));
-    return CGRectMake(self.cardOrigin.x, self.cardOrigin.y, cw, ch);
+    CGPoint o = self.cardOrigin;
+    o.x = MIN(MAX(8, o.x), MAX(8, W - cw - 8));
+    o.y = MIN(MAX(8, o.y), MAX(8, H - ch - 8));
+    self.cardOrigin = o;
+    return CGRectMake(o.x, o.y, cw, ch);
 }
 
 - (void)layoutOverlay {

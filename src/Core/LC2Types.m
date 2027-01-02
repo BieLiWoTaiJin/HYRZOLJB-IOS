@@ -3,6 +3,7 @@
 //
 
 #import "LC2Types.h"
+#import <UIKit/UIKit.h>
 
 NSString *const LC2RunnerStateNotification = @"LC2RunnerStateNotification";
 NSString *const LC2RunnerLogNotification   = @"LC2RunnerLogNotification";

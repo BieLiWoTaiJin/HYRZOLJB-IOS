@@ -247,7 +247,7 @@
 
 - (void)onCellSwitch:(UISwitch *)sw {
     NSInteger i = sw.tag;
-    NSMutableArray *arr = LC2Store.shared.config.actions;
+    NSMutableArray<LC2Action *> *arr = LC2Store.shared.config.actions;
     if (i >= 0 && i < (NSInteger)arr.count) {
         arr[i].enabled = sw.isOn;
         [LC2Store.shared save];
