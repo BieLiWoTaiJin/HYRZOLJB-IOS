@@ -43,6 +43,9 @@ static BOOL LC2B(id v, BOOL fallback) {
         _timeoutMs = 5000;
         _retryIntervalMs = 200;
         _maxRetries = 0;
+        _successOp = LC2FindSuccessOpTap;
+        _failureOp = LC2FindFailureOpSkip;
+        _pauseMs = 1000;
         _postDelayMs = 0;
     }
     return self;
@@ -61,6 +64,9 @@ static BOOL LC2B(id v, BOOL fallback) {
     a.timeoutMs = self.timeoutMs;
     a.retryIntervalMs = self.retryIntervalMs;
     a.maxRetries = self.maxRetries;
+    a.successOp = self.successOp;
+    a.failureOp = self.failureOp;
+    a.pauseMs = self.pauseMs;
     a.postDelayMs = self.postDelayMs;
     return a;
 }
@@ -78,6 +84,9 @@ static BOOL LC2B(id v, BOOL fallback) {
     [c encodeInteger:self.timeoutMs forKey:@"timeoutMs"];
     [c encodeInteger:self.retryIntervalMs forKey:@"retryIntervalMs"];
     [c encodeInteger:self.maxRetries forKey:@"maxRetries"];
+    [c encodeInteger:self.successOp forKey:@"successOp"];
+    [c encodeInteger:self.failureOp forKey:@"failureOp"];
+    [c encodeInteger:self.pauseMs forKey:@"pauseMs"];
     [c encodeInteger:self.postDelayMs forKey:@"postDelayMs"];
 }
 
@@ -95,6 +104,9 @@ static BOOL LC2B(id v, BOOL fallback) {
         _timeoutMs = [c decodeIntegerForKey:@"timeoutMs"];
         _retryIntervalMs = [c decodeIntegerForKey:@"retryIntervalMs"];
         _maxRetries = [c decodeIntegerForKey:@"maxRetries"];
+        _successOp = (LC2FindSuccessOp)[c decodeIntegerForKey:@"successOp"];
+        _failureOp = (LC2FindFailureOp)[c decodeIntegerForKey:@"failureOp"];
+        _pauseMs = MAX(0, [c decodeIntegerForKey:@"pauseMs"]);
         _postDelayMs = [c decodeIntegerForKey:@"postDelayMs"];
     }
     return self;
@@ -115,6 +127,9 @@ static BOOL LC2B(id v, BOOL fallback) {
         @"timeoutMs": @(self.timeoutMs),
         @"retryIntervalMs": @(self.retryIntervalMs),
         @"maxRetries": @(self.maxRetries),
+        @"successOp": @(self.successOp),
+        @"failureOp": @(self.failureOp),
+        @"pauseMs": @(self.pauseMs),
         @"postDelayMs": @(self.postDelayMs),
     };
 }
@@ -136,18 +151,36 @@ static BOOL LC2B(id v, BOOL fallback) {
     a.timeoutMs = MAX(0, LC2I(d[@"timeoutMs"], 5000));
     a.retryIntervalMs = MAX(50, LC2I(d[@"retryIntervalMs"], 200));
     a.maxRetries = MAX(0, LC2I(d[@"maxRetries"], 0));
+    a.successOp = (LC2FindSuccessOp)LC2I(d[@"successOp"], 0);
+    a.failureOp = (LC2FindFailureOp)LC2I(d[@"failureOp"], 0);
+    a.pauseMs = MAX(0, LC2I(d[@"pauseMs"], 1000));
     a.postDelayMs = MAX(0, LC2I(d[@"postDelayMs"], 0));
     return a;
 }
 
 - (NSString *)typeLabel {
-    return self.type == LC2ActionTypeFindTap ? @"识图点击" : @"坐标点击";
+    switch (self.type) {
+        case LC2ActionTypeFindTap: return @"识图点击";
+        case LC2ActionTypePause: return @"暂停";
+        case LC2ActionTypeStop: return @"中断";
+        default: return @"坐标点击";
+    }
 }
 
 - (NSString *)summary {
     if (self.type == LC2ActionTypeFindTap) {
         NSString *tn = self.templateName.length ? self.templateName : @"未选模板";
-        return [NSString stringWithFormat:@"模板 %@  相似度 %.0f%%", tn, self.threshold * 100.0];
+        NSString *succ = self.successOp == LC2FindSuccessOpContinue ? @"不点击" :
+                         (self.successOp == LC2FindSuccessOpStop ? @"中断" : @"点击");
+        NSString *fail = self.failureOp == LC2FindFailureOpStop ? @"中断" : @"跳过";
+        return [NSString stringWithFormat:@"模板 %@  相似度 %.0f%%  成功:%@ 失败:%@",
+                tn, self.threshold * 100.0, succ, fail];
+    }
+    if (self.type == LC2ActionTypePause) {
+        return [NSString stringWithFormat:@"等待 %ldms", (long)self.pauseMs];
+    }
+    if (self.type == LC2ActionTypeStop) {
+        return @"停止后续所有动作";
     }
     return [NSString stringWithFormat:@"(%.0f, %.0f)  按住 %ldms",
             self.tapPoint.x, self.tapPoint.y, (long)self.holdMs];

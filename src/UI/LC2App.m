@@ -316,7 +316,8 @@ static UIView *LC2FindFirstResponder(UIView *v);
     CGFloat cw = MIN(300, W - 16);
     CGFloat ch = MIN(430, H - 24);
     if (!self.cardPlaced) {
-        self.cardOrigin = CGPointMake(W - cw - 8, MAX(8, (H - ch) / 2.0));
+        // 默认在屏幕正中间弹出
+        self.cardOrigin = CGPointMake((W - cw) / 2.0, (H - ch) / 2.0);
         self.cardPlaced = YES;
     }
     CGPoint o = self.cardOrigin;
@@ -418,6 +419,7 @@ static UIView *LC2FindFirstResponder(UIView *v);
     self.panel.hidden = YES;
     self.logView.hidden = YES;
     [self closeEdit];
+    self.cardPlaced = NO; // 下次弹出重新居中
     [self.overlayWindow restorePreviousKeyWindow];
 }
 
@@ -460,6 +462,11 @@ static UIView *LC2FindFirstResponder(UIView *v);
         a.name = [NSString stringWithFormat:@"点按 %ld", (long)n];
         a.tapPoint = CGPointMake(sz.width / 2.0, sz.height / 2.0);
         a.holdMs = 60;
+    } else if (type == LC2ActionTypePause) {
+        a.name = [NSString stringWithFormat:@"暂停 %ld", (long)n];
+        a.pauseMs = 1000;
+    } else if (type == LC2ActionTypeStop) {
+        a.name = [NSString stringWithFormat:@"中断 %ld", (long)n];
     } else {
         a.name = [NSString stringWithFormat:@"识图 %ld", (long)n];
         a.templateName = @"";
@@ -469,6 +476,8 @@ static UIView *LC2FindFirstResponder(UIView *v);
         a.maxRetries = 0;
         a.holdMs = 60;
         a.searchRect = CGRectZero;
+        a.successOp = LC2FindSuccessOpTap;
+        a.failureOp = LC2FindFailureOpSkip;
     }
     [cfg.actions addObject:a];
     [[LC2Store shared] save];

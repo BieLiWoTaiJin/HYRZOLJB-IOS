@@ -21,6 +21,9 @@
 @property (nonatomic, strong) UITextField *timeoutField;
 @property (nonatomic, strong) UITextField *retryField;
 @property (nonatomic, strong) UITextField *maxRetryField;
+@property (nonatomic, strong) UITextField *pauseField;
+@property (nonatomic, strong) UISegmentedControl *successSeg;
+@property (nonatomic, strong) UISegmentedControl *failureSeg;
 @property (nonatomic, strong) UISlider *thresholdSlider;
 @property (nonatomic, strong) UILabel *thresholdLabel;
 @property (nonatomic, strong) UIImageView *thumbView;
@@ -111,7 +114,7 @@
         UIButton *test = [LC2UI button:@"▶ 测试点击（按当前坐标）" target:self action:@selector(onTestTap) bg:[LC2UI accent]];
         test.tag = 337;
         [rTest addSubview:test];
-    } else {
+    } else if (_draft.type == LC2ActionTypeFindTap) {
         UIView *rThumb = [self containerAtY:&y height:86];
         _thumbView = [[UIImageView alloc] initWithFrame:CGRectMake(12, 4, 120, 76)];
         _thumbView.contentMode = UIViewContentModeScaleAspectFit;
@@ -171,25 +174,58 @@
         _maxRetryField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.maxRetries] to:rt3 kb:UIKeyboardTypeNumberPad];
         [_findRows addObject:rt3];
 
+        // 识图成功后操作
+        UIView *rSucc = [self containerAtY:&y height:34];
+        [self attachLabel:@"成功后" to:rSucc];
+        _successSeg = [[UISegmentedControl alloc] initWithItems:@[@"点击命中", @"不点击", @"中断"]];
+        _successSeg.selectedSegmentIndex = MIN(2, MAX(0, _draft.successOp));
+        [self styleSeg:_successSeg];
+        [rSucc addSubview:_successSeg];
+        [_findRows addObject:rSucc];
+
+        // 识图失败后操作
+        UIView *rFail = [self containerAtY:&y height:34];
+        [self attachLabel:@"失败后" to:rFail];
+        _failureSeg = [[UISegmentedControl alloc] initWithItems:@[@"跳过继续", @"中断"]];
+        _failureSeg.selectedSegmentIndex = MIN(1, MAX(0, _draft.failureOp));
+        [self styleSeg:_failureSeg];
+        [rFail addSubview:_failureSeg];
+        [_findRows addObject:rFail];
+
         UIView *rTest = [self containerAtY:&y height:40];
         UIButton *test = [LC2UI button:@"▶ 测试识图（单次，不点击）" target:self action:@selector(onTestFind) bg:[LC2UI accent]];
         test.tag = 338;
         [rTest addSubview:test];
+    } else if (_draft.type == LC2ActionTypePause) {
+        UIView *rpause = [self containerAtY:&y];
+        [self attachLabel:@"暂停时长 ms" to:rpause];
+        _pauseField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.pauseMs] to:rpause kb:UIKeyboardTypeNumberPad];
+    } else {
+        // 中断动作
+        UIView *rinfo = [self containerAtY:&y height:44];
+        UILabel *info = [LC2UI label:@"执行到本动作时，立即停止后续所有动作" size:12 color:[UIColor colorWithWhite:0.85 alpha:1] bold:NO];
+        info.numberOfLines = 2;
+        info.tag = 910;
+        [rinfo addSubview:info];
     }
 
-    UIView *rResult = [self containerAtY:&y height:46];
-    _testLabel = [LC2UI label:@"测试结果会显示在这里" size:11 color:[UIColor colorWithWhite:0.8 alpha:1] bold:NO];
-    _testLabel.tag = 339;
-    _testLabel.numberOfLines = 2;
-    [rResult addSubview:_testLabel];
+    if (_draft.type == LC2ActionTypeTap || _draft.type == LC2ActionTypeFindTap) {
+        UIView *rResult = [self containerAtY:&y height:46];
+        _testLabel = [LC2UI label:@"测试结果会显示在这里" size:11 color:[UIColor colorWithWhite:0.8 alpha:1] bold:NO];
+        _testLabel.tag = 339;
+        _testLabel.numberOfLines = 2;
+        [rResult addSubview:_testLabel];
 
-    UIView *rh = [self containerAtY:&y];
-    [self attachLabel:@"按住 ms" to:rh];
-    _holdField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.holdMs] to:rh kb:UIKeyboardTypeNumberPad];
+        UIView *rh = [self containerAtY:&y];
+        [self attachLabel:@"按住 ms" to:rh];
+        _holdField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.holdMs] to:rh kb:UIKeyboardTypeNumberPad];
+    }
 
-    UIView *rp = [self containerAtY:&y];
-    [self attachLabel:@"后延时 ms" to:rp];
-    _postDelayField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.postDelayMs] to:rp kb:UIKeyboardTypeNumberPad];
+    if (_draft.type != LC2ActionTypeStop) {
+        UIView *rp = [self containerAtY:&y];
+        [self attachLabel:@"后延时 ms" to:rp];
+        _postDelayField = [self attachField:[NSString stringWithFormat:@"%ld", (long)_draft.postDelayMs] to:rp kb:UIKeyboardTypeNumberPad];
+    }
 
     // 排序/删除按钮行
     UIView *rOps = [self containerAtY:&y height:44];
@@ -247,6 +283,10 @@
             } else if (c == _thresholdSlider) {
                 _thresholdSlider.frame = CGRectMake(112, 4, sw - 178, 24);
                 _thresholdLabel.frame = CGRectMake(CGRectGetMaxX(_thresholdSlider.frame) + 6, 4, 50, 24);
+            } else if (c == _successSeg || c == _failureSeg) {
+                c.frame = CGRectMake(114, 3, sw - 126, 28);
+            } else if (c.tag == 910) {
+                c.frame = CGRectMake(12, 4, sw - 24, 36);
             }
         }
         for (UIView *c in sub.subviews) {
@@ -269,6 +309,15 @@
         [self viewWithTag:343].frame = CGRectMake(CGRectGetMaxX(down.frame) + 8, 2, bw, 32);
     }
     _scroll.contentSize = CGSizeMake(sw, MAX(1, y + 6));
+}
+
+- (void)styleSeg:(UISegmentedControl *)seg {
+    seg.selectedSegmentTintColor = [LC2UI accent];
+    UIFont *f = [UIFont systemFontOfSize:11];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor, NSFontAttributeName: f}
+                       forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor, NSFontAttributeName: f}
+                       forState:UIControlStateSelected];
 }
 
 #pragma mark - 行构造辅助
@@ -323,13 +372,17 @@
     _draft.name = _nameField.text.length ? _nameField.text : _draft.typeLabel;
     if (_draft.type == LC2ActionTypeTap) {
         _draft.tapPoint = CGPointMake(_xField.text.doubleValue, _yField.text.doubleValue);
-    } else {
+    } else if (_draft.type == LC2ActionTypeFindTap) {
         _draft.timeoutMs = MAX(100, _timeoutField.text.integerValue);
         _draft.retryIntervalMs = MAX(50, _retryField.text.integerValue);
         _draft.maxRetries = MAX(0, _maxRetryField.text.integerValue);
+        if (_successSeg) _draft.successOp = (LC2FindSuccessOp)MIN(2, MAX(0, _successSeg.selectedSegmentIndex));
+        if (_failureSeg) _draft.failureOp = (LC2FindFailureOp)MIN(1, MAX(0, _failureSeg.selectedSegmentIndex));
+    } else if (_draft.type == LC2ActionTypePause) {
+        _draft.pauseMs = MAX(0, _pauseField.text.integerValue);
     }
-    _draft.holdMs = MAX(20, _holdField.text.integerValue);
-    _draft.postDelayMs = MAX(0, _postDelayField.text.integerValue);
+    if (_holdField) _draft.holdMs = MAX(20, _holdField.text.integerValue);
+    if (_postDelayField) _draft.postDelayMs = MAX(0, _postDelayField.text.integerValue);
 }
 
 - (void)onSave {

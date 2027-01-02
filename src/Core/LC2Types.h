@@ -7,7 +7,20 @@
 
 typedef NS_ENUM(NSInteger, LC2ActionType) {
     LC2ActionTypeTap = 0,     // 点击指定坐标
-    LC2ActionTypeFindTap = 1, // 找图 -> 点击命中中心
+    LC2ActionTypeFindTap = 1, // 找图 -> 按成功/失败操作处理
+    LC2ActionTypePause = 2,   // 暂停指定时长
+    LC2ActionTypeStop = 3,    // 中断整个序列
+};
+
+typedef NS_ENUM(NSInteger, LC2FindSuccessOp) {
+    LC2FindSuccessOpTap = 0,      // 点击命中中心（默认）
+    LC2FindSuccessOpContinue = 1, // 不点击，继续下一步
+    LC2FindSuccessOpStop = 2,     // 中断整个序列
+};
+
+typedef NS_ENUM(NSInteger, LC2FindFailureOp) {
+    LC2FindFailureOpSkip = 0,     // 跳过本动作继续（默认）
+    LC2FindFailureOpStop = 1,     // 中断整个序列
 };
 
 @interface LC2Action : NSObject <NSCoding, NSSecureCoding, NSCopying>
@@ -26,6 +39,11 @@ typedef NS_ENUM(NSInteger, LC2ActionType) {
 @property (nonatomic, assign) NSInteger timeoutMs;     // 每轮最多等待
 @property (nonatomic, assign) NSInteger retryIntervalMs;
 @property (nonatomic, assign) NSInteger maxRetries;    // 0=无限，直到超时/停止
+@property (nonatomic, assign) LC2FindSuccessOp successOp;
+@property (nonatomic, assign) LC2FindFailureOp failureOp;
+
+// pause
+@property (nonatomic, assign) NSInteger pauseMs;
 
 @property (nonatomic, assign) NSInteger postDelayMs;   // 动作后额外等待（0=用默认）
 

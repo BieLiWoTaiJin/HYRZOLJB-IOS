@@ -80,8 +80,17 @@
         addTap.tag = 201; [self addSubview:addTap];
         UIButton *addFind = [LC2UI button:@"+ 识图" target:self action:@selector(onAddFind) bg:[LC2UI card]];
         addFind.tag = 202; [self addSubview:addFind];
+        UIButton *addPause = [LC2UI button:@"+ 暂停" target:self action:@selector(onAddPause) bg:[LC2UI card]];
+        addPause.tag = 204; [self addSubview:addPause];
+        UIButton *addStop = [LC2UI button:@"+ 中断" target:self action:@selector(onAddStop) bg:[LC2UI card]];
+        addStop.tag = 205; [self addSubview:addStop];
         UIButton *logBtn = [LC2UI button:@"日志" target:self action:@selector(onLog) bg:[LC2UI card]];
         logBtn.tag = 203; [self addSubview:logBtn];
+        for (NSInteger t = 201; t <= 205; t++) {
+            UIButton *b = [self viewWithTag:t];
+            if ([b isKindOfClass:[UIButton class]])
+                b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        }
 
         _statusLabel = [LC2UI label:@"就绪" size:11 color:[UIColor colorWithWhite:0.75 alpha:1] bold:NO];
         _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -119,10 +128,15 @@
     _tableView.frame = CGRectMake(10, y, w - 20, MAX(60, h - bottomH - y));
 
     CGFloat by = CGRectGetMaxY(_tableView.frame) + 8;
-    UIView *b1 = [self viewWithTag:201], *b2 = [self viewWithTag:202], *b3 = [self viewWithTag:203];
-    b1.frame = CGRectMake(10, by, (w - 36) / 3.0, 32);
-    b2.frame = CGRectMake(CGRectGetMaxX(b1.frame) + 8, by, (w - 36) / 3.0, 32);
-    b3.frame = CGRectMake(CGRectGetMaxX(b2.frame) + 8, by, (w - 36) / 3.0, 32);
+    NSInteger btns[5] = {201, 202, 204, 205, 203}; // 点按 识图 暂停 中断 日志
+    CGFloat gap = 5;
+    CGFloat bw = (w - 20 - gap * 4) / 5.0;
+    CGFloat bx = 10;
+    for (int i = 0; i < 5; i++) {
+        UIView *b = [self viewWithTag:btns[i]];
+        b.frame = CGRectMake(bx, by, bw, 32);
+        bx = CGRectGetMaxX(b.frame) + gap;
+    }
 
     CGFloat ly = by + 40;
     _loopSeg.frame = CGRectMake(10, ly, (w - 20) * 0.52, 32);
@@ -184,6 +198,8 @@
 - (void)onClose { [self.delegate panelClose]; }
 - (void)onAddTap { [self.delegate panelAddAction:LC2ActionTypeTap]; }
 - (void)onAddFind { [self.delegate panelAddAction:LC2ActionTypeFindTap]; }
+- (void)onAddPause { [self.delegate panelAddAction:LC2ActionTypePause]; }
+- (void)onAddStop { [self.delegate panelAddAction:LC2ActionTypeStop]; }
 - (void)onLog { [self.delegate panelShowLog]; }
 
 - (void)onStartStop {

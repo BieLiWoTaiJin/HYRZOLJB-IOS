@@ -226,7 +226,10 @@
             LC2Action *a = enabled[idx];
             [self executeAction:a index:idx + 1];
             if (self.stopRequested) break;
-            NSInteger delay = a.postDelayMs > 0 ? a.postDelayMs : cfg.defaultIntervalMs;
+            // 暂停动作的时长本身即等待，不再叠加默认间隔（仅叠加用户设置的后延时）
+            NSInteger delay = (a.type == LC2ActionTypePause)
+                ? a.postDelayMs
+                : (a.postDelayMs > 0 ? a.postDelayMs : cfg.defaultIntervalMs);
             [self sleepMs:delay];
         }
         // 无限循环且所有动作都无间隔时，保底微小间隔防止忙等
@@ -237,6 +240,16 @@
 }
 
 - (void)executeAction:(LC2Action *)a index:(NSUInteger)index {
+    if (a.type == LC2ActionTypePause) {
+        LC2Logf(@"#%lu 暂停 %ldms", (unsigned long)index, (long)MAX(0, a.pauseMs));
+        [self sleepMs:MAX(0, a.pauseMs)];
+        return;
+    }
+    if (a.type == LC2ActionTypeStop) {
+        LC2Logf(@"#%lu 中断：停止后续所有动作", (unsigned long)index);
+        self.stopRequested = YES;
+        return;
+    }
     if (a.type == LC2ActionTypeTap) {
         LC2Logf(@"#%lu 坐标点击 (%.0f, %.0f) 按住 %ldms",
                 (unsigned long)index, a.tapPoint.x, a.tapPoint.y, (long)a.holdMs);
@@ -246,10 +259,13 @@
         return;
     }
 
-    // 识图点击
+    BOOL failStop = (a.failureOp == LC2FindFailureOpStop);
+    // 识图
     UIImage *tpl = [[LC2Store shared] templateImageForName:a.templateName];
     if (!tpl) {
-        LC2Logf(@"#%lu 识图跳过：模板不存在（%@）", (unsigned long)index, a.templateName ?: @"空");
+        LC2Logf(@"#%lu 识图失败：模板不存在（%@）%@", (unsigned long)index,
+                a.templateName ?: @"空", failStop ? @" → 中断执行" : @" → 跳过");
+        if (failStop) self.stopRequested = YES;
         return;
     }
 
@@ -261,12 +277,16 @@
     while (!self.stopRequested) {
         NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - start;
         if (elapsed >= timeoutSec) {
-            LC2Logf(@"#%lu 识图超时（%ldms），未找到模板，跳过", (unsigned long)index, (long)a.timeoutMs);
+            LC2Logf(@"#%lu 识图超时（%ldms）未命中%@", (unsigned long)index,
+                    (long)a.timeoutMs, failStop ? @" → 中断执行" : @" → 跳过");
+            if (failStop) self.stopRequested = YES;
             return;
         }
         attempt++;
         if (maxRetries > 0 && attempt > maxRetries) {
-            LC2Logf(@"#%lu 识图达到最大重试 %ld 次仍未命中，跳过", (unsigned long)index, (long)maxRetries);
+            LC2Logf(@"#%lu 识图达到最大重试 %ld 次未命中%@", (unsigned long)index,
+                    (long)maxRetries, failStop ? @" → 中断执行" : @" → 跳过");
+            if (failStop) self.stopRequested = YES;
             return;
         }
 
@@ -282,10 +302,19 @@
                             screenPointSize:sz];
             }
             if (m && m.found) {
-                LC2Logf(@"#%lu 识图命中 (%.0f, %.0f) 相似度 %.1f%%（第 %ld 次）",
-                        (unsigned long)index, m.center.x, m.center.y, m.score * 100.0, (long)attempt);
                 [self postHitRects:@[[NSValue valueWithCGRect:m.rect]]];
-                [LC2Touch.shared tapAt:m.center holdMs:a.holdMs];
+                if (a.successOp == LC2FindSuccessOpStop) {
+                    LC2Logf(@"#%lu 识图命中 (%.0f, %.0f) 相似度 %.1f%%（第 %ld 次）→ 中断执行",
+                            (unsigned long)index, m.center.x, m.center.y, m.score * 100.0, (long)attempt);
+                    self.stopRequested = YES;
+                } else if (a.successOp == LC2FindSuccessOpContinue) {
+                    LC2Logf(@"#%lu 识图命中 (%.0f, %.0f) 相似度 %.1f%%（第 %ld 次）→ 不点击继续",
+                            (unsigned long)index, m.center.x, m.center.y, m.score * 100.0, (long)attempt);
+                } else {
+                    LC2Logf(@"#%lu 识图命中 (%.0f, %.0f) 相似度 %.1f%%（第 %ld 次）→ 点击",
+                            (unsigned long)index, m.center.x, m.center.y, m.score * 100.0, (long)attempt);
+                    [LC2Touch.shared tapAt:m.center holdMs:a.holdMs];
+                }
                 return;
             }
             if (attempt == 1 || attempt % 10 == 0) {
