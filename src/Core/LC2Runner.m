@@ -52,7 +52,11 @@
 
     dispatch_async(self.queue, ^{
         @autoreleasepool {
-            [self runLoopBody];
+            @try {
+                [self runLoopBody];
+            } @catch (NSException *e) {
+                LC2Logf(@"执行异常：%@", e.reason);
+            }
         }
         [self setRunningNotify:NO];
         LC2Logf(self.stopRequested ? @"■ 已停止" : @"✔ 执行完成");

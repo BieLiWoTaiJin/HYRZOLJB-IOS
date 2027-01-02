@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "LC2MatchC.h"
 
 static int g_failures = 0;
@@ -149,6 +150,44 @@ int main(void) {
         // 左上 2x2 均值 = (0+10+40+50)/4 = 25
         CHECK(dst && dst[0] == 25, "downsample avg[0]=%d expect 25", dst ? dst[0] : -1);
         free(dst);
+    }
+
+    // ---- 用例 8：真机尺寸 1320x2868 + 90x90 模板，必须快速命中 ----
+    {
+        const int W = 1320, H = 2868, PX = 700, PY = 1500, PW = 90, PH = 90;
+        uint8_t *screen = make_screen(W, H);
+        uint8_t *tpl = copy_patch(screen, W, PX, PY, PW, PH);
+        LC2Match m;
+        clock_t t0 = clock();
+        int r = LC2MatchBest(screen, W, H, W, tpl, PW, PH, PW,
+                             0, 0, 0, 0, 0.85f, &m);
+        double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
+        printf("     large 1320x2868 match: r=%d score=%.3f at (%d,%d) %.1fms\n",
+               r, m.score, m.cx, m.cy, ms);
+        CHECK(r == 1, "real-size screen should match, r=%d score=%.3f", r, m.score);
+        CHECK(abs(m.cx - (PX + PW / 2)) <= 3, "cx=%d expect~%d", m.cx, PX + PW / 2);
+        CHECK(abs(m.cy - (PY + PH / 2)) <= 3, "cy=%d expect~%d", m.cy, PY + PH / 2);
+        CHECK(ms < 1500.0, "match too slow: %.1fms", ms);
+        free(tpl); free(screen);
+    }
+
+    // ---- 用例 9：真机尺寸下目标不存在，耗时仍应有界（不卡死）----
+    {
+        const int W = 1320, H = 2868, TW = 90, TH = 90;
+        uint8_t *screen = make_screen(W, H);
+        uint8_t *tpl = (uint8_t *)malloc((size_t)TW * TH);
+        for (int y = 0; y < TH; y++)
+            for (int x = 0; x < TW; x++)
+                tpl[y * TW + x] = ((x / 9 + y / 9) % 2) ? 230 : 25;
+        LC2Match m;
+        clock_t t0 = clock();
+        int r = LC2MatchBest(screen, W, H, W, tpl, TW, TH, TW,
+                             0, 0, 0, 0, 0.85f, &m);
+        double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
+        printf("     large 1320x2868 absent: r=%d score=%.3f %.1fms\n", r, m.score, ms);
+        CHECK(r == 0, "absent template should not match, r=%d score=%.3f", r, m.score);
+        CHECK(ms < 3000.0, "absent match too slow: %.1fms", ms);
+        free(tpl); free(screen);
     }
 
     printf("\n==== %d checks, %d failures ====\n", g_checks, g_failures);

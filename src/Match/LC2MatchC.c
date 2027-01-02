@@ -1,5 +1,8 @@
 //
 //  LC2MatchC.c
+//  灰度模板匹配：积分图 NCC + 图像金字塔粗到细搜索。
+//  图像统计量（ΣI、ΣI²）由积分图 O(1) 取得，每个位置只做一次模板互相关，
+//  整次搜索工作量有上限（大图不再退化为全分辨率穷举）。
 //
 
 #include "LC2MatchC.h"
@@ -7,13 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define LC2_MAX_CAND 20
+
 int LC2DownsampleGray(const uint8_t *src, int w, int h, int stride, int factor,
                       uint8_t **dst, int *outW, int *outH, int *outStride) {
     if (!src || !dst || !outW || !outH || !outStride) return -1;
     if (w <= 0 || h <= 0 || stride < w || factor < 1) return -1;
-    if (w % factor != 0 || h % factor != 0) {
-        // 非整除时按向上取整输出尺寸，边缘按有效像素数平均。
-    }
     int ow = (w + factor - 1) / factor;
     int oh = (h + factor - 1) / factor;
     uint8_t *buf = (uint8_t *)malloc((size_t)ow * (size_t)oh);
@@ -42,132 +44,315 @@ int LC2DownsampleGray(const uint8_t *src, int w, int h, int stride, int factor,
     return 0;
 }
 
-typedef struct {
-    int idx;
-    float score;
-} LC2Cand;
-
-static int cmp_cand_desc(const void *a, const void *b) {
-    float sa = ((const LC2Cand *)a)->score;
-    float sb = ((const LC2Cand *)b)->score;
-    return (sa < sb) ? 1 : (sa > sb) ? -1 : 0;
-}
-
-// 单尺度精确 NCC，返回 score，同时检查数值稳定性。
-static float ncc_at(const uint8_t *img, int istride, int x, int y,
-                    const uint8_t *tpl, int tstride, int tw, int th) {
-    const size_t n = (size_t)tw * (size_t)th;
-    double sumT = 0.0, sumT2 = 0.0, sumI = 0.0, sumI2 = 0.0, sumTI = 0.0;
-    for (int j = 0; j < th; j++) {
-        const uint8_t *tr = tpl + (size_t)j * (size_t)tstride;
-        const uint8_t *ir = img + (size_t)(y + j) * (size_t)istride + x;
-        for (int i = 0; i < tw; i++) {
-            double tv = tr[i], iv = ir[i];
-            sumT += tv; sumI += iv;
-            sumT2 += tv * tv; sumI2 += iv * iv;
-            sumTI += tv * iv;
-        }
-    }
-    double num = sumTI - sumT * sumI / (double)n;
-    double denT = sumT2 - sumT * sumT / (double)n;
-    double denI = sumI2 - sumI * sumI / (double)n;
-    double den = sqrt(denT * denI);
-    if (den < 1e-9) {
-        // 模板接近纯色：退化为平均亮度差匹配
-        return (fabs(sumT - sumI) / (double)n < 6.0) ? 0.85f : 0.0f;
-    }
-    return (float)(num / den);
-}
-
-static int find_at_scale(const uint8_t *img, int iw, int ih, int is,
-                         const uint8_t *tpl, int tw, int th, int ts,
-                         int rx, int ry, int rw, int rh,
-                         float minScore, int step, int maxKeep,
-                         LC2Match **outArr, int *outCount, int *outBestIdx,
-                         float *outBestScore) {
-    *outArr = NULL; *outCount = 0;
-    if (tw > iw || th > ih) return -1;
-
-    // ROI 约束：匹配窗口必须完整落在 [rx,rx+rw] x [ry,ry+rh] 内
-    if (rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx + rw > iw || ry + rh > ih) {
-        if (rw <= 0 || rh <= 0) {
-            rx = 0; ry = 0; rw = iw; rh = ih;
-        } else {
-            if (rx < 0) rx = 0;
-            if (ry < 0) ry = 0;
-            if (rx > iw - 1) rx = iw - 1;
-            if (ry > ih - 1) ry = ih - 1;
-            rw = iw - rx; rh = ih - ry;
-        }
-    }
-    int minX = rx, maxX = rx + rw - tw;
-    int minY = ry, maxY = ry + rh - th;
-    if (maxX < minX || maxY < minY) return -1;
-
-    LC2Cand *cands = (LC2Cand *)malloc(sizeof(LC2Cand) * (size_t)(maxKeep > 64 ? maxKeep : 64));
-    if (!cands) return -1;
-    int count = 0, cap = (maxKeep > 64 ? maxKeep : 64);
-
-    for (int y = minY; y <= maxY; y += step) {
-        for (int x = minX; x <= maxX; x += step) {
-            float s = ncc_at(img, is, x, y, tpl, ts, tw, th);
-            if (s < minScore) continue;
-            if (count >= cap) {
-                // 扩容（不丢失更优候选）
-                int ncap = cap * 2;
-                LC2Cand *nc = (LC2Cand *)realloc(cands, sizeof(LC2Cand) * (size_t)ncap);
-                if (!nc) break;
-                cands = nc; cap = ncap;
+// 模板降采样：只取完整块（floor），使粗层坐标 x 严格对应原图 [x*f, (x+1)*f)。
+static uint8_t *LC2DownsampleFloor(const uint8_t *src, int w, int h, int stride, int factor,
+                                   int *outW, int *outH) {
+    int ow = w / factor, oh = h / factor;
+    if (ow < 1) ow = 1;
+    if (oh < 1) oh = 1;
+    uint8_t *buf = (uint8_t *)malloc((size_t)ow * (size_t)oh);
+    if (!buf) return NULL;
+    for (int y = 0; y < oh; y++) {
+        int y0 = y * factor, y1 = y0 + factor;
+        if (y1 > h) y1 = h;
+        for (int x = 0; x < ow; x++) {
+            int x0 = x * factor, x1 = x0 + factor;
+            if (x1 > w) x1 = w;
+            long sum = 0, cnt = 0;
+            for (int yy = y0; yy < y1; yy++) {
+                const uint8_t *row = src + (size_t)yy * (size_t)stride + x0;
+                for (int xx = 0; xx < x1 - x0; xx++) sum += row[xx];
+                cnt += (x1 - x0);
             }
-            cands[count].idx = y * iw + x; // 暂存坐标索引（iw 已知）
-            cands[count].score = s;
-            count++;
+            buf[(size_t)y * (size_t)ow + (size_t)x] = cnt > 0 ? (uint8_t)(sum / cnt) : 0;
         }
     }
+    *outW = ow;
+    *outH = oh;
+    return buf;
+}
 
-    // 同时记录精确最佳（覆盖 maxX/maxY 边界）
-    LC2Match best = {minX, minY, minX + tw / 2, minY + th / 2, -2.0f};
-    float bs = -2.0f;
-    if (count > 0) {
-        qsort(cands, (size_t)count, sizeof(LC2Cand), cmp_cand_desc);
-        bs = cands[0].score;
-        int bi = cands[0].idx;
-        best.x = bi % iw; best.y = bi / iw;
-        best.cx = best.x + tw / 2; best.cy = best.y + th / 2;
-        best.score = bs;
-    } else {
-        // 没有超过 minScore 的候选时，在网格里找最高分，保证 out 有意义
-        for (int y = minY; y <= maxY; y += step) {
-            for (int x = minX; x <= maxX; x += step) {
-                float s = ncc_at(img, is, x, y, tpl, ts, tw, th);
-                if (s > bs) {
-                    bs = s;
-                    best.x = x; best.y = y; best.cx = x + tw / 2; best.cy = y + th / 2; best.score = s;
+// 生成去均值模板（float），并返回模板方差/均值。
+static float *LC2CenterTpl(const uint8_t *tpl, int tw, int th, int stride,
+                           double *outVar, double *outMean) {
+    int n = tw * th;
+    double sum = 0, sum2 = 0;
+    for (int y = 0; y < th; y++) {
+        const uint8_t *r = tpl + (size_t)y * (size_t)stride;
+        for (int x = 0; x < tw; x++) {
+            double v = r[x];
+            sum += v;
+            sum2 += v * v;
+        }
+    }
+    double mean = sum / (double)n;
+    double var = sum2 - sum * sum / (double)n;
+    if (var < 0) var = 0;
+    float *tc = (float *)malloc(sizeof(float) * (size_t)n);
+    if (!tc) return NULL;
+    for (int y = 0; y < th; y++) {
+        const uint8_t *r = tpl + (size_t)y * (size_t)stride;
+        float *o = tc + (size_t)y * (size_t)tw;
+        for (int x = 0; x < tw; x++) o[x] = (float)((double)r[x] - mean);
+    }
+    *outVar = var;
+    *outMean = mean;
+    return tc;
+}
+
+static inline float LC2ClampScore(double s) {
+    if (s > 1.0) return 1.0f;
+    if (s < -1.0) return -1.0f;
+    return (float)s;
+}
+
+static int LC2BuildIntegral(const uint8_t *img, int w, int h, int stride,
+                            uint32_t **outS, uint64_t **outS2) {
+    int ws = w + 1;
+    size_t cells = (size_t)ws * (size_t)(h + 1);
+    uint32_t *s = (uint32_t *)calloc(cells, sizeof(uint32_t));
+    uint64_t *s2 = (uint64_t *)calloc(cells, sizeof(uint64_t));
+    if (!s || !s2) { free(s); free(s2); return -1; }
+    for (int y = 0; y < h; y++) {
+        uint32_t rs = 0;
+        uint64_t rs2 = 0;
+        const uint8_t *row = img + (size_t)y * (size_t)stride;
+        const uint32_t *prev = s + (size_t)y * (size_t)ws;
+        uint32_t *cur = s + (size_t)(y + 1) * (size_t)ws;
+        const uint64_t *prev2 = s2 + (size_t)y * (size_t)ws;
+        uint64_t *cur2 = s2 + (size_t)(y + 1) * (size_t)ws;
+        for (int x = 0; x < w; x++) {
+            uint32_t v = row[x];
+            rs += v;
+            rs2 += (uint64_t)v * (uint64_t)v;
+            cur[x + 1] = prev[x + 1] + rs;
+            cur2[x + 1] = prev2[x + 1] + rs2;
+        }
+    }
+    *outS = s;
+    *outS2 = s2;
+    return 0;
+}
+
+// 积分图版 NCC：图像均值/方差 O(1)，仅互相关需要遍历模板像素。
+static float LC2NccIntegral(const uint8_t *img, int istride, int x, int y,
+                            const float *tc, int tw, int th,
+                            double tVar, double tMean, double invN,
+                            const uint32_t *iis, const uint64_t *iis2, int isw) {
+    int x1 = x + tw, y1 = y + th;
+    uint32_t sI = iis[(size_t)y1 * (size_t)isw + x1] - iis[(size_t)y * (size_t)isw + x1]
+                - iis[(size_t)y1 * (size_t)isw + x] + iis[(size_t)y * (size_t)isw + x];
+    if (tVar < 1e-6) {
+        // 纯色模板：退化为平均亮度差
+        double d = fabs((double)sI * invN - tMean);
+        double sc = 1.0 - d / 32.0;
+        return (float)(sc < 0 ? 0 : sc > 1 ? 1 : sc);
+    }
+    uint64_t sI2 = iis2[(size_t)y1 * (size_t)isw + x1] - iis2[(size_t)y * (size_t)isw + x1]
+                 - iis2[(size_t)y1 * (size_t)isw + x] + iis2[(size_t)y * (size_t)isw + x];
+    double varI = (double)sI2 - (double)sI * (double)sI * invN;
+    if (varI < 1e-3) return 0.0f;
+    float cross = 0.0f;
+    for (int j = 0; j < th; j++) {
+        const uint8_t *ir = img + (size_t)(y + j) * (size_t)istride + x;
+        const float *tr = tc + (size_t)j * (size_t)tw;
+        for (int i = 0; i < tw; i++) cross += ir[i] * tr[i];
+    }
+    return LC2ClampScore((double)cross / sqrt(tVar * varI));
+}
+
+// 非积分图版 NCC（原分辨率精修用，只评估少量位置）。
+static float LC2NccDirect(const uint8_t *img, int istride, int x, int y,
+                          const float *tc, int tw, int th,
+                          double tVar, double tMean, double invN) {
+    double sI = 0, sI2 = 0, cross = 0;
+    if (tVar < 1e-6) {
+        for (int j = 0; j < th; j++) {
+            const uint8_t *ir = img + (size_t)(y + j) * (size_t)istride + x;
+            for (int i = 0; i < tw; i++) sI += ir[i];
+        }
+        double d = fabs(sI * invN - tMean);
+        double sc = 1.0 - d / 32.0;
+        return (float)(sc < 0 ? 0 : sc > 1 ? 1 : sc);
+    }
+    for (int j = 0; j < th; j++) {
+        const uint8_t *ir = img + (size_t)(y + j) * (size_t)istride + x;
+        const float *tr = tc + (size_t)j * (size_t)tw;
+        for (int i = 0; i < tw; i++) {
+            double v = ir[i];
+            sI += v;
+            sI2 += v * v;
+            cross += v * tr[i];
+        }
+    }
+    double varI = sI2 - sI * sI * invN;
+    if (varI < 1e-3) return 0.0f;
+    return LC2ClampScore(cross / sqrt(tVar * varI));
+}
+
+typedef struct {
+    int f, w, h;
+    uint8_t *img;
+    int tw, th;
+    float *tc;
+    double tVar, tMean, invN;
+    uint32_t *iis;
+    uint64_t *iis2;
+    int isw;
+} LC2Level;
+
+typedef struct {
+    int x, y;
+    float score;
+} LC2Pt;
+
+static void LC2LevelFree(LC2Level *L) {
+    free(L->img);
+    free(L->tc);
+    free(L->iis);
+    free(L->iis2);
+    memset(L, 0, sizeof(*L));
+}
+
+static int LC2LevelInit(LC2Level *L, const uint8_t *screen, int sw, int sh, int sstride,
+                        const uint8_t *tpl, int tw0, int th0, int tstride, int f) {
+    memset(L, 0, sizeof(*L));
+    L->f = f;
+    uint8_t *ds = NULL;
+    int dw = 0, dh = 0, dsStride = 0;
+    if (LC2DownsampleGray(screen, sw, sh, sstride, f, &ds, &dw, &dh, &dsStride) != 0) return -1;
+    L->img = ds;
+    L->w = dw;
+    L->h = dh;
+    int ltw = 0, lth = 0;
+    uint8_t *lt = LC2DownsampleFloor(tpl, tw0, th0, tstride, f, &ltw, &lth);
+    if (!lt) { LC2LevelFree(L); return -1; }
+    L->tw = ltw;
+    L->th = lth;
+    L->tc = LC2CenterTpl(lt, ltw, lth, ltw, &L->tVar, &L->tMean);
+    free(lt);
+    if (!L->tc) { LC2LevelFree(L); return -1; }
+    L->invN = 1.0 / ((double)ltw * (double)lth);
+    if (LC2BuildIntegral(L->img, L->w, L->h, dsStride, &L->iis, &L->iis2) != 0) {
+        LC2LevelFree(L);
+        return -1;
+    }
+    L->isw = L->w + 1;
+    return 0;
+}
+
+// 粗层扫描：找出得分最高的若干互不重叠候选（NMS）。
+static int LC2ScanCoarse(const LC2Level *L, int minX, int maxX, int minY, int maxY,
+                         LC2Pt *cands, int maxCand, int nmsR) {
+    int n = 0;
+    float floorScore = -2.0f;
+    for (int y = minY; y <= maxY; y++) {
+        for (int x = minX; x <= maxX; x++) {
+            float sc = LC2NccIntegral(L->img, L->w, x, y, L->tc, L->tw, L->th,
+                                      L->tVar, L->tMean, L->invN, L->iis, L->iis2, L->isw);
+            if (n == maxCand && sc <= floorScore) continue;
+            int hit = -1;
+            for (int i = 0; i < n; i++) {
+                if (cands[i].x - x >= -nmsR && cands[i].x - x <= nmsR &&
+                    cands[i].y - y >= -nmsR && cands[i].y - y <= nmsR) {
+                    hit = i;
+                    break;
                 }
             }
-        }
-        if (bs == -2.0f) {
-            float s = ncc_at(img, is, minX, minY, tpl, ts, tw, th);
-            best.score = s; bs = s;
+            if (hit >= 0) {
+                if (sc > cands[hit].score) {
+                    cands[hit].x = x;
+                    cands[hit].y = y;
+                    cands[hit].score = sc;
+                }
+            } else if (n < maxCand) {
+                cands[n].x = x;
+                cands[n].y = y;
+                cands[n].score = sc;
+                n++;
+            } else {
+                int lo = 0;
+                for (int i = 1; i < n; i++) if (cands[i].score < cands[lo].score) lo = i;
+                if (sc > cands[lo].score) {
+                    cands[lo].x = x;
+                    cands[lo].y = y;
+                    cands[lo].score = sc;
+                }
+            }
+            if (n == maxCand) {
+                floorScore = cands[0].score;
+                for (int i = 1; i < n; i++) if (cands[i].score < floorScore) floorScore = cands[i].score;
+            }
         }
     }
-
-    int n = (count < maxKeep) ? count : maxKeep;
-    LC2Match *arr = n > 0 ? (LC2Match *)malloc(sizeof(LC2Match) * (size_t)n) : NULL;
-    for (int i = 0; i < n; i++) {
-        int bi = cands[i].idx;
-        arr[i].x = bi % iw; arr[i].y = bi / iw;
-        arr[i].cx = arr[i].x + tw / 2; arr[i].cy = arr[i].y + th / 2;
-        arr[i].score = cands[i].score;
+    // 按得分降序
+    for (int i = 1; i < n; i++) {
+        LC2Pt v = cands[i];
+        int j = i - 1;
+        while (j >= 0 && cands[j].score < v.score) {
+            cands[j + 1] = cands[j];
+            j--;
+        }
+        cands[j + 1] = v;
     }
-    free(cands);
-
-    // 若 n>0，确保 arr[0] 就是全局最佳（粗网格最高点），精修后可能更新
-    *outArr = arr;
-    *outCount = n;
-    *outBestIdx = -1; // 精修在外层做
-    *outBestScore = bs;
     return n;
+}
+
+// 候选逐层细化到原分辨率：每一层只在上一层的 2 倍坐标 ±2 范围内搜索。
+static void LC2RefineCandidate(const LC2Level *levels, int nlev, int startIdx,
+                               const uint8_t *screen, int sstride,
+                               const float *tcFull, int tw0, int th0,
+                               double tVarFull, double tMeanFull, double invNFull,
+                               int minX, int minY, int maxX, int maxY,
+                               int startX, int startY,
+                               float *bestScore, int *bestX, int *bestY) {
+    int px = startX, py = startY;
+    for (int li = startIdx + 1; li < nlev; li++) {
+        const LC2Level *L = &levels[li];
+        int ex = px * 2, ey = py * 2;
+        int limX = L->w - L->tw, limY = L->h - L->th;
+        int loX = ex - 2, hiX = ex + 2, loY = ey - 2, hiY = ey + 2;
+        if (loX < 0) loX = 0;
+        if (loY < 0) loY = 0;
+        if (hiX > limX) hiX = limX;
+        if (hiY > limY) hiY = limY;
+        if (loX > hiX) { int t = ex < 0 ? 0 : (ex > limX ? limX : ex); loX = hiX = t; }
+        if (loY > hiY) { int t = ey < 0 ? 0 : (ey > limY ? limY : ey); loY = hiY = t; }
+        float bs = -2.0f;
+        int bx = loX, by = loY;
+        for (int yy = loY; yy <= hiY; yy++) {
+            for (int xx = loX; xx <= hiX; xx++) {
+                float sc = LC2NccIntegral(L->img, L->w, xx, yy, L->tc, L->tw, L->th,
+                                          L->tVar, L->tMean, L->invN, L->iis, L->iis2, L->isw);
+                if (sc > bs) { bs = sc; bx = xx; by = yy; }
+            }
+        }
+        px = bx;
+        py = by;
+    }
+    // 原分辨率 ±2 精修（限制在 ROI 内）
+    int ex = px * 2, ey = py * 2;
+    int loX = ex - 2, hiX = ex + 2, loY = ey - 2, hiY = ey + 2;
+    if (loX < minX) loX = minX;
+    if (loY < minY) loY = minY;
+    if (hiX > maxX) hiX = maxX;
+    if (hiY > maxY) hiY = maxY;
+    if (loX > hiX) { int t = ex < minX ? minX : (ex > maxX ? maxX : ex); loX = hiX = t; }
+    if (loY > hiY) { int t = ey < minY ? minY : (ey > maxY ? maxY : ey); loY = hiY = t; }
+    float bs = -2.0f;
+    int bx = loX, by = loY;
+    for (int yy = loY; yy <= hiY; yy++) {
+        for (int xx = loX; xx <= hiX; xx++) {
+            float sc = LC2NccDirect(screen, sstride, xx, yy, tcFull, tw0, th0,
+                                    tVarFull, tMeanFull, invNFull);
+            if (sc > bs) { bs = sc; bx = xx; by = yy; }
+        }
+    }
+    if (bs > *bestScore) {
+        *bestScore = bs;
+        *bestX = bx;
+        *bestY = by;
+    }
 }
 
 int LC2MatchBest(const uint8_t *screen, int sw, int sh, int sstride,
@@ -180,128 +365,104 @@ int LC2MatchBest(const uint8_t *screen, int sw, int sh, int sstride,
     if (sstride < sw || tstride < tw) return -1;
     if (tw > sw || th > sh) return -1;
 
-    // 小图或模板较大时直接原尺度搜索，保证小图精度
-    if (sw <= 384 || tw < 24 || th < 24) {
-        LC2Match *cands = NULL; int n = 0, bi = -1; float bs = 0;
-        int rc = find_at_scale(screen, sw, sh, sstride, tpl, tw, th, tstride,
-                               rx, ry, rw, rh, threshold - 0.15f, 1, 64,
-                               &cands, &n, &bi, &bs);
-        if (rc < 0) return -1;
+    // ROI 归一化
+    if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = sw; rh = sh; }
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rx + rw > sw) rw = sw - rx;
+    if (ry + rh > sh) rh = sh - ry;
+    if (rw < tw || rh < th) return -1;
+    int minX = rx, minY = ry;
+    int maxX = rx + rw - tw, maxY = ry + rh - th;
 
-        LC2Match best = {0, 0, 0, 0, -2.0f};
-        int found = 0;
-        if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                if (cands[i].score > best.score) best = cands[i];
+    double tVarFull = 0, tMeanFull = 0;
+    float *tcFull = LC2CenterTpl(tpl, tw, th, tstride, &tVarFull, &tMeanFull);
+    if (!tcFull) return -1;
+    double invNFull = 1.0 / ((double)tw * (double)th);
+
+    float bestScore = -2.0f;
+    int bx = minX, by = minY;
+
+    // 粗层因子：模板短边在粗层至少 6 像素，最大 16；过小模板直接原分辨率扫描
+    int F = 1;
+    int mind = tw < th ? tw : th;
+    while (F * 2 <= 16 && mind / (F * 2) >= 6) F *= 2;
+
+    if (F == 1) {
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                float sc = LC2NccDirect(screen, sstride, x, y, tcFull, tw, th,
+                                        tVarFull, tMeanFull, invNFull);
+                if (sc > bestScore) { bestScore = sc; bx = x; by = y; }
             }
-            found = (best.score >= threshold) ? 1 : 0;
-            // 最高候选若低于阈值，仍给出全局最高分（find_at_scale 的 best 可能高于 cands 已筛）
-        } else {
-            // 重新扫一遍找最高分（不受 threshold 过滤）
-            float minx = 1e9f;
-            (void)minx;
-            int maxX = sw - tw, maxY = sh - th;
-            if (rw > 0 && rh > 0 && rx >= 0 && ry >= 0 && rx + rw <= sw && ry + rh <= sh) {
-                maxX = rx + rw - tw;
-                int mxY = ry + rh - th;
-                if (maxY > mxY) maxY = mxY;
-            }
-            best.x = 0; best.y = 0; best.cx = tw / 2; best.cy = th / 2; best.score = -2.0f;
-            for (int y = (ry > 0 ? ry : 0); y <= maxY; y++) {
-                for (int x = (rx > 0 ? rx : 0); x <= maxX; x++) {
-                    float s = ncc_at(screen, sstride, x, y, tpl, tstride, tw, th);
-                    if (s > best.score) {
-                        best.score = s; best.x = x; best.y = y;
-                        best.cx = x + tw / 2; best.cy = y + th / 2;
-                    }
-                }
-            }
-            found = (best.score >= threshold) ? 1 : 0;
         }
-        free(cands);
-        if (out) *out = best;
-        return found ? 1 : 0;
+        free(tcFull);
+        if (out) {
+            out->x = bx; out->y = by;
+            out->cx = bx + tw / 2; out->cy = by + th / 2;
+            out->score = bestScore;
+        }
+        return bestScore >= threshold ? 1 : 0;
     }
 
-    // 大图：factor 2 降采样粗搜 + 原图邻域精修
-    const int factor = 2;
-    uint8_t *ds = NULL, *dt = NULL;
-    int dw = 0, dh = 0, dsStride = 0, tdw = 0, tdh = 0, dtStride = 0;
-    if (LC2DownsampleGray(screen, sw, sh, sstride, factor, &ds, &dw, &dh, &dsStride) != 0) return -1;
-    if (LC2DownsampleGray(tpl, tw, th, tstride, factor, &dt, &tdw, &tdh, &dtStride) != 0) {
-        free(ds); return -1;
+    int nlev = 0;
+    for (int f = F; f >= 2; f /= 2) nlev++;
+    LC2Level *levels = (LC2Level *)calloc((size_t)nlev, sizeof(LC2Level));
+    if (!levels) { free(tcFull); return -1; }
+    int ok = 1;
+    for (int i = 0, f = F; i < nlev; i++, f /= 2) {
+        if (LC2LevelInit(&levels[i], screen, sw, sh, sstride, tpl, tw, th, tstride, f) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    if (!ok) {
+        for (int i = 0; i < nlev; i++) LC2LevelFree(&levels[i]);
+        free(levels);
+        free(tcFull);
+        return -1;
     }
 
-    LC2Match *cands = NULL; int n = 0, bi = -1; float bs = 0;
-    find_at_scale(ds, dw, dh, dsStride, dt, tdw, tdh, dtStride,
-                  rx / factor, ry / factor, rw > 0 ? rw / factor : 0, rh > 0 ? rh / factor : 0,
-                  threshold - 0.16f, 2, 48, &cands, &n, &bi, &bs);
-
-    LC2Match best = {0, 0, 0, 0, -2.0f};
-    int found = 0;
-
-    if (n > 0) {
+    LC2Pt cands[LC2_MAX_CAND];
+    // 由粗到细逐层尝试；粗层未达阈值时退到更细一层重新粗搜（工作量有上限）
+    for (int li = 0; li < nlev; li++) {
+        const LC2Level *L = &levels[li];
+        if (li > 0) {
+            double posX = (double)(maxX - minX + 1) / L->f + 1.0;
+            double posY = (double)(maxY - minY + 1) / L->f + 1.0;
+            double work = posX * posY * (double)L->tw * (double)L->th;
+            if (work > 250e6) break;
+        }
+        int limX = L->w - L->tw, limY = L->h - L->th;
+        if (limX < 0 || limY < 0) continue;
+        int cMinX = minX / L->f, cMinY = minY / L->f;
+        int cMaxX = maxX / L->f + 1, cMaxY = maxY / L->f + 1;
+        if (cMinX < 0) cMinX = 0;
+        if (cMinY < 0) cMinY = 0;
+        if (cMinX > limX) cMinX = limX;
+        if (cMinY > limY) cMinY = limY;
+        if (cMaxX > limX) cMaxX = limX;
+        if (cMaxY > limY) cMaxY = limY;
+        int nmsR = (L->tw < L->th ? L->tw : L->th) / 4;
+        if (nmsR < 1) nmsR = 1;
+        int n = LC2ScanCoarse(L, cMinX, cMaxX, cMinY, cMaxY, cands, LC2_MAX_CAND, nmsR);
         for (int i = 0; i < n; i++) {
-            int gx = cands[i].x * factor, gy = cands[i].y * factor;
-            for (int dy = -factor * 2; dy <= factor * 2; dy += 1) {
-                for (int dx = -factor * 2; dx <= factor * 2; dx += 1) {
-                    int x = gx + dx, y = gy + dy;
-                    if (x < 0 || y < 0 || x + tw > sw || y + th > sh) continue;
-                    // 保证精修窗口不越出有效 ROI
-                    if (rw > 0 && rh > 0 && (x < rx || y < ry || x + tw > rx + rw || y + th > ry + rh)) continue;
-                    float s = ncc_at(screen, sstride, x, y, tpl, tstride, tw, th);
-                    if (s > best.score) {
-                        best.score = s; best.x = x; best.y = y;
-                        best.cx = x + tw / 2; best.cy = y + th / 2;
-                    }
-                }
-            }
+            LC2RefineCandidate(levels, nlev, li, screen, sstride, tcFull, tw, th,
+                               tVarFull, tMeanFull, invNFull, minX, minY, maxX, maxY,
+                               cands[i].x, cands[i].y, &bestScore, &bx, &by);
+            if (bestScore >= threshold) break; // 已命中，无需再验证其余候选
         }
-        found = (best.score >= threshold) ? 1 : 0;
+        if (bestScore >= threshold) break;
     }
 
-    if (!found) {
-        // 原尺度兜底搜索（ROI 内）
-        int minX = 0, minY = 0, maxX = sw - tw, maxY = sh - th;
-        if (rw > 0 && rh > 0) {
-            minX = (rx > 0) ? rx : 0;
-            minY = (ry > 0) ? ry : 0;
-            if (rx + rw <= sw) maxX = rx + rw - tw;
-            if (ry + rh <= sh) maxY = ry + rh - th;
-        }
-        if (maxX >= minX && maxY >= minY) {
-            LC2Match fallback = {minX, minY, minX + tw / 2, minY + th / 2, -2.0f};
-            int step = (sw > 1500) ? 3 : 2;
-            for (int y = minY; y <= maxY; y += step) {
-                for (int x = minX; x <= maxX; x += step) {
-                    float s = ncc_at(screen, sstride, x, y, tpl, tstride, tw, th);
-                    if (s >= threshold) {
-                        // 局部精修
-                        for (int dy = -step; dy <= step; dy++) {
-                            int yy = y + dy;
-                            if (yy < minY || yy > maxY) continue;
-                            for (int dx = -step; dx <= step; dx++) {
-                                int xx = x + dx;
-                                if (xx < minX || xx > maxX) continue;
-                                float ss = ncc_at(screen, sstride, xx, yy, tpl, tstride, tw, th);
-                                if (ss > fallback.score) {
-                                    fallback.score = ss; fallback.x = xx; fallback.y = yy;
-                                    fallback.cx = xx + tw / 2; fallback.cy = yy + th / 2;
-                                }
-                            }
-                        }
-                        if (fallback.score > best.score) best = fallback;
-                    } else if (best.score < 0.0f && s > best.score) {
-                        best.score = s; best.x = x; best.y = y;
-                        best.cx = x + tw / 2; best.cy = y + th / 2;
-                    }
-                }
-            }
-            if (best.score >= threshold) found = 1;
-        }
-    }
+    for (int i = 0; i < nlev; i++) LC2LevelFree(&levels[i]);
+    free(levels);
+    free(tcFull);
 
-    free(ds); free(dt); free(cands);
-    if (out) *out = best;
-    return found ? 1 : 0;
+    if (out) {
+        out->x = bx; out->y = by;
+        out->cx = bx + tw / 2; out->cy = by + th / 2;
+        out->score = bestScore;
+    }
+    return bestScore >= threshold ? 1 : 0;
 }

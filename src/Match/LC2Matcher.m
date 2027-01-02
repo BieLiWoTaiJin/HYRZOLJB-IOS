@@ -4,6 +4,8 @@
 
 #import "LC2Matcher.h"
 #import "LC2MatchC.h"
+#import "LC2Log.h"
+#include <string.h>
 
 @implementation LC2MatchResult
 @end
@@ -24,9 +26,7 @@ static uint8_t *LC2ImageToGray(UIImage *img, int *outW, int *outH, CGFloat *outS
     CGColorSpaceRelease(cs);
     if (!ctx) { free(rgba); return NULL; }
 
-    // 统一按左上原点绘制（与 drawViewHierarchy 坐标方向一致）
-    CGContextTranslateCTM(ctx, 0, (CGFloat)h);
-    CGContextScaleCTM(ctx, 1, -1);
+    // CGBitmapContext 自身 y 轴向上、内存首行即图像顶行，直接绘制即正向（不能再翻转）
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
     CGContextRelease(ctx);
 
@@ -94,8 +94,6 @@ static uint8_t *LC2ImageToGray(UIImage *img, int *outW, int *outH, CGFloat *outS
                                                               kCGImageAlphaPremultipliedLast) : NULL;
                 CGColorSpaceRelease(rgb);
                 if (c2) {
-                    CGContextTranslateCTM(c2, 0, (CGFloat)expectTH);
-                    CGContextScaleCTM(c2, 1, -1);
                     CGContextDrawImage(c2, CGRectMake(0, 0, (CGFloat)expectTW, (CGFloat)expectTH), cg);
                     CGContextRelease(c2);
                     for (int i = 0, n = expectTW * expectTH; i < n; i++) {
@@ -124,8 +122,11 @@ static uint8_t *LC2ImageToGray(UIImage *img, int *outW, int *outH, CGFloat *outS
     int rh = (int)floor(searchRect.size.height / ratio);
 
     LC2Match m;
+    memset(&m, 0, sizeof(m));
+    NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
     int rc = LC2MatchBest(sg, sw, sh, sw, finalT, ftw, fth, ftw,
                           rx, ry, rw, rh, (float)threshold, &m);
+    NSTimeInterval ms = (NSProcessInfo.processInfo.systemUptime - t0) * 1000.0;
 
     if (rc >= 0) {
         res.score = m.score;
@@ -133,6 +134,9 @@ static uint8_t *LC2ImageToGray(UIImage *img, int *outW, int *outH, CGFloat *outS
         res.rect = CGRectMake(m.x * ratio, m.y * ratio, ftw * ratio, fth * ratio);
         res.center = CGPointMake(CGRectGetMidX(res.rect), CGRectGetMidY(res.rect));
     }
+    LC2Logf(@"[match] 屏%dx%d 模板%dx%d(用%dx%d) ROI(%d,%d %dx%d) => rc=%d 得分%.3f @(%.0f,%.0f) %.0fms",
+            sw, sh, tw, th, ftw, fth, rx, ry, rw, rh, rc, m.score,
+            res.center.x, res.center.y, ms);
 
     free(sg);
     free(tg);
