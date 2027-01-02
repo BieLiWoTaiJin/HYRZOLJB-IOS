@@ -20,10 +20,6 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 #pragma mark - 可穿透根视图
 
-@interface UIWindow (LC2PrivateOrder)
-- (void)orderFrontRegardless;
-@end
-
 @interface LC2RootView : UIView
 @end
 @implementation LC2RootView
@@ -363,7 +359,6 @@ static UIView *LC2FindFirstResponder(UIView *v);
 
 - (void)showPanel {
     if (self.overlayWindow.hidden) self.overlayWindow.hidden = NO;
-    [self.overlayWindow orderFrontRegardless];
     [self closePickerAnimated:NO];
     [self closeEdit];
     self.logView.hidden = YES;
