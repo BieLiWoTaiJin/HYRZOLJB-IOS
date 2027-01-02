@@ -128,6 +128,18 @@ def push(files, commit_message):
         })
         log(f"  blob {rel} ({len(content)} B)")
 
+    # 远端存在但本地已删除的文件：tree API 中置 sha=null 删除，保证远端树与本地一致。
+    if base_tree:
+        local_paths = {rel for rel, _ in files}
+        remote = api("GET", f"/repos/{REPO}/git/trees/{base_tree}?recursive=1")
+        for item in remote.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            p = item["path"]
+            if p not in local_paths:
+                tree_items.append({"path": p, "mode": "100644", "type": "blob", "sha": None})
+                log(f"  delete {p}")
+
     log("[4/5] 创建 tree / commit")
     tree_body = {"tree": tree_items}
     if base_tree:
