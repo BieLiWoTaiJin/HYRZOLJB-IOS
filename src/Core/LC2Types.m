@@ -123,6 +123,8 @@ static BOOL LC2B(id v, BOOL fallback) {
 }
 
 - (NSDictionary *)toDict {
+    NSMutableArray *successDicts = [NSMutableArray arrayWithCapacity:self.successActions.count];
+    for (LC2Action *c in self.successActions) [successDicts addObject:[c toDict]];
     return @{
         @"name": self.name ?: @"",
         @"enabled": @(self.enabled),
@@ -139,7 +141,7 @@ static BOOL LC2B(id v, BOOL fallback) {
         @"maxRetries": @(self.maxRetries),
         @"successOp": @(self.successOp),
         @"failureOp": @(self.failureOp),
-        @"successActions": [self.successActions valueForKey:@"toDict"] ?: @[],
+        @"successActions": successDicts,
         @"pauseMs": @(self.pauseMs),
         @"postDelayMs": @(self.postDelayMs),
     };

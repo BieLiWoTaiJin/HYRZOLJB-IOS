@@ -85,6 +85,7 @@ typedef NS_ENUM(NSInteger, LC2PickerDrag) {
 
         _confirmBtn = [LC2UI button:@"确定" target:self action:@selector(onConfirmTap) bg:[LC2UI accent]];
         _confirmBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _confirmBtn.hidden = (mode == LC2PickerModePoint); // 取点模式点一下即完成
         [self addSubview:_confirmBtn];
         [self updateConfirmTitle];
     }
@@ -310,12 +311,13 @@ typedef NS_ENUM(NSInteger, LC2PickerDrag) {
             [self updateSelView];
             return;
         }
+        if (_mode == LC2PickerModeRegion && !_moved) {
+            // 区域模式：在旧选区外轻点 = 清空搜索区域（全屏）
+            if (self.onFinish) self.onFinish(CGRectZero);
+            return;
+        }
         _selRect = _startRect;
         [self updateSelView];
-        if (_mode == LC2PickerModeRegion && CGRectIsEmpty(_selRect) && !_moved) {
-            // 轻点空白 = 清空搜索区域（全屏）
-            if (self.onFinish) self.onFinish(CGRectZero);
-        }
         return;
     }
     // 移动/缩放结束：保留选区，等待点“确定”
