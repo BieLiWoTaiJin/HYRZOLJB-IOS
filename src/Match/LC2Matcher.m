@@ -4,118 +4,140 @@
 
 #import "LC2Matcher.h"
 #import "LC2MatchC.h"
-#import "LC2Log.h"
-#import <math.h>
 
 @implementation LC2MatchResult
 @end
 
-@implementation LC2Matcher
-
-/// 把 UIImage 转成紧凑 8-bit 灰度缓冲（左上原点，行 0 = 视觉顶部）。
-/// 调用方负责 free(*outGray)。
-+ (uint8_t *)grayBufferFromImage:(UIImage *)image
-                           width:(int *)outW
-                          height:(int *)outH
-                          stride:(int *)outStride {
-    CGImageRef cg = image.CGImage;
+static uint8_t *LC2ImageToGray(UIImage *img, int *outW, int *outH, CGFloat *outScale) {
+    *outW = 0; *outH = 0;
+    if (!img) return NULL;
+    CGImageRef cg = img.CGImage;
     if (!cg) return NULL;
-    size_t w = CGImageGetWidth(cg);
-    size_t h = CGImageGetHeight(cg);
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
     if (w == 0 || h == 0) return NULL;
 
-    uint8_t *gray = (uint8_t *)malloc(w * h);
-    if (!gray) return NULL;
+    uint8_t *rgba = (uint8_t *)malloc(w * h * 4);
+    if (!rgba) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4, cs,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(rgba); return NULL; }
 
-    CGColorSpaceRef grayCS = CGColorSpaceCreateDeviceGray();
-    CGContextRef ctx = CGBitmapContextCreate(gray, w, h, 8, w, grayCS,
-                                             kCGImageAlphaNone);
-    CGColorSpaceRelease(grayCS);
-    if (!ctx) {
-        free(gray);
-        return NULL;
-    }
-    // CG 上下文原点在左下；翻转 CTM 后绘制，使缓冲行 0 对应视觉顶部，
-    // 与 UIImage point 坐标系（左上原点）保持一致。
+    // 统一按左上原点绘制（与 drawViewHierarchy 坐标方向一致）
     CGContextTranslateCTM(ctx, 0, (CGFloat)h);
-    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextScaleCTM(ctx, 1, -1);
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
     CGContextRelease(ctx);
 
-    if (outW) *outW = (int)w;
-    if (outH) *outH = (int)h;
-    if (outStride) *outStride = (int)w;
+    uint8_t *gray = (uint8_t *)malloc(w * h);
+    if (!gray) { free(rgba); return NULL; }
+    for (size_t i = 0, n = w * h; i < n; i++) {
+        CGFloat r = rgba[i*4], g = rgba[i*4+1], b = rgba[i*4+2];
+        int v = (int)(0.299 * r + 0.587 * g + 0.114 * b + 0.5);
+        gray[i] = (uint8_t)(v > 255 ? 255 : v);
+    }
+    free(rgba);
+
+    *outW = (int)w; *outH = (int)h;
+    *outScale = (CGFloat)w / MAX(1.0, img.size.width);
     return gray;
 }
 
-+ (LC2MatchResult *)resultFromMatch:(LC2Match)m screenScale:(CGFloat)scale {
-    LC2MatchResult *r = [[LC2MatchResult alloc] init];
-    r.score = m.score;
-    r.center = CGPointMake(m.cx / scale, m.cy / scale);
-    r.rect = CGRectMake(m.x / scale, m.y / scale, m.w / scale, m.h / scale);
-    return r;
-}
+@implementation LC2Matcher
 
-+ (LC2MatchResult *)matchTemplate:(UIImage *)tpl
-                        inScreen:(UIImage *)screen
-                   normalizedROI:(CGRect)roi
-                       threshold:(double)threshold
-                        lastBest:(LC2MatchResult **)lastBest {
-    if (lastBest) *lastBest = nil;
-    if (!tpl || !screen) return nil;
++ (LC2MatchResult *)matchInImage:(UIImage *)screen
+                       templImage:(UIImage *)tpl
+                        threshold:(CGFloat)threshold
+                      searchRect:(CGRect)searchRect
+                screenPointSize:(CGSize)screenPointSize {
+    LC2MatchResult *res = [[LC2MatchResult alloc] init];
+    res.found = NO;
+    res.score = 0;
+    if (!screen || !tpl || screen.size.width <= 0 || screen.size.height <= 0) return res;
 
-    int sw, sh, ss, tw, th, ts;
-    uint8_t *screenGray = [self grayBufferFromImage:screen width:&sw height:&sh stride:&ss];
-    uint8_t *tplGray = [self grayBufferFromImage:tpl width:&tw height:&th stride:&ts];
-    if (!screenGray || !tplGray) {
-        free(screenGray);
-        free(tplGray);
-        LC2Logf(@"识图失败：无法生成灰度缓冲");
-        return nil;
+    int sw = 0, sh = 0, tw = 0, th = 0;
+    CGFloat sScale = 1, tScale = 1;
+    uint8_t *sg = LC2ImageToGray(screen, &sw, &sh, &sScale);
+    uint8_t *tg = LC2ImageToGray(tpl, &tw, &th, &tScale);
+    if (!sg || !tg) {
+        free(sg); free(tg);
+        return res;
     }
 
-    CGFloat scale = screen.scale > 0 ? screen.scale : 1.0;
+    // 模板像素 -> 截图屏幕像素比例：模板是按 point 尺寸记录的截图区域或用户裁剪区域。
+    // 模板图本身的像素密度可能和当前截图不同，这里按“目标窗口 point”尺寸对齐：
+    // 模板在屏幕上的期望 point 宽 = tpl.size.width（point），换算到截图像素 = * (sw / screenPointSize.width)
+    CGFloat k = (screenPointSize.width > 1) ? ((CGFloat)sw / screenPointSize.width) : sScale;
+    int expectTW = MAX(8, (int)round(tpl.size.width * k));
+    int expectTH = MAX(8, (int)round(tpl.size.height * k));
 
-    int rx = 0, ry = 0, rw = 0, rh = 0;  // 0 宽高 = 全屏
-    if (roi.size.width > 0.01 && roi.size.height > 0.01) {
-        rx = (int)lround(roi.origin.x * sw);
-        ry = (int)lround(roi.origin.y * sh);
-        rw = (int)lround(roi.size.width * sw);
-        rh = (int)lround(roi.size.height * sh);
+    uint8_t *finalT = tg;
+    int ftw = tw, fth = th;
+    uint8_t *scaled = NULL;
+
+    if (abs(expectTW - tw) > 2 || abs(expectTH - th) > 2) {
+        // 尺寸不一致时重采样模板到屏幕像素尺度（模板截图缩放/不同窗口像素密度情况）
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+        void *buf = malloc((size_t)expectTW * (size_t)expectTH);
+        CGContextRef ctx = buf ? CGBitmapContextCreate(buf, expectTW, expectTH, 8,
+                                                       (size_t)expectTW, cs, 0) : NULL;
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            // 从原图放大到目标尺寸
+            CGImageRef cg = tpl.CGImage;
+            if (cg) {
+                CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+                uint8_t *tmp = (uint8_t *)calloc(1, (size_t)expectTW * (size_t)expectTH * 4);
+                CGContextRef c2 = tmp ? CGBitmapContextCreate(tmp, expectTW, expectTH, 8,
+                                                              (size_t)expectTW * 4, rgb,
+                                                              kCGImageAlphaPremultipliedLast) : NULL;
+                CGColorSpaceRelease(rgb);
+                if (c2) {
+                    CGContextTranslateCTM(c2, 0, (CGFloat)expectTH);
+                    CGContextScaleCTM(c2, 1, -1);
+                    CGContextDrawImage(c2, CGRectMake(0, 0, (CGFloat)expectTW, (CGFloat)expectTH), cg);
+                    CGContextRelease(c2);
+                    for (int i = 0, n = expectTW * expectTH; i < n; i++) {
+                        int v = (int)(0.299*tmp[i*4] + 0.587*tmp[i*4+1] + 0.114*tmp[i*4+2] + 0.5);
+                        ((uint8_t *)buf)[i] = (uint8_t)(v > 255 ? 255 : v);
+                    }
+                    scaled = (uint8_t *)buf;
+                    finalT = scaled; ftw = expectTW; fth = expectTH;
+                } else {
+                    free(buf);
+                }
+                free(tmp);
+            } else {
+                free(buf);
+            }
+        } else {
+            free(buf);
+        }
     }
+
+    CGFloat ratio = (screenPointSize.width > 1) ? (screenPointSize.width / (CGFloat)sw)
+                                                : (screen.scale > 0 ? 1.0 / screen.scale : 1.0);
+    int rx = (int)floor(searchRect.origin.x / ratio);
+    int ry = (int)floor(searchRect.origin.y / ratio);
+    int rw = (int)floor(searchRect.size.width / ratio);
+    int rh = (int)floor(searchRect.size.height / ratio);
 
     LC2Match m;
-    int rc = LC2MatchBest(screenGray, sw, sh, ss,
-                          tplGray, tw, th, ts,
-                          rx, ry, rw, rh,
-                          (float)threshold, &m);
+    int rc = LC2MatchBest(sg, sw, sh, sw, finalT, ftw, fth, ftw,
+                          rx, ry, rw, rh, (float)threshold, &m);
 
-    LC2MatchResult *best = [self resultFromMatch:m screenScale:scale];
-    if (lastBest) *lastBest = best;
+    if (rc >= 0) {
+        res.score = m.score;
+        res.found = (rc == 1);
+        res.rect = CGRectMake(m.x * ratio, m.y * ratio, ftw * ratio, fth * ratio);
+        res.center = CGPointMake(CGRectGetMidX(res.rect), CGRectGetMidY(res.rect));
+    }
 
-    free(screenGray);
-    free(tplGray);
-
-    if (rc == 1) return best;
-    return nil;
-}
-
-+ (UIImage *)cropImage:(UIImage *)image inRect:(CGRect)rectPoints {
-    if (!image || rectPoints.size.width < 2 || rectPoints.size.height < 2) return nil;
-
-    CGFloat scale = image.scale > 0 ? image.scale : 1.0;
-    CGSize targetSize = rectPoints.size;
-
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-    fmt.scale = scale;
-    fmt.opaque = YES;
-
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:targetSize format:fmt];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        // UIKit 坐标系左上原点；把原图向左上偏移裁剪原点即可。
-        [image drawAtPoint:CGPointMake(-rectPoints.origin.x, -rectPoints.origin.y)];
-    }];
+    free(sg);
+    free(tg);
+    free(scaled);
+    return res;
 }
 
 @end

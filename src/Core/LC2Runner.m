@@ -1,5 +1,6 @@
 //
 //  LC2Runner.m
+//  串行执行多动作：坐标点击 / 识图后点击。永不占用主线程。
 //
 
 #import "LC2Runner.h"
@@ -9,212 +10,216 @@
 #import "LC2Matcher.h"
 #import "LC2Log.h"
 
-NSNotificationName const LC2RunnerStateNotification = @"LC2RunnerStateNotification";
-NSString *const LC2RunnerStateKey = @"state";
-NSString *const LC2RunnerStatusKey = @"status";
-
 @interface LC2Runner ()
-@property (nonatomic, assign) LC2RunState state;
-@property (nonatomic, assign) BOOL stopRequested;
+@property (atomic, assign, readwrite, getter=isRunning) BOOL running;
 @property (nonatomic, strong) dispatch_queue_t queue;
+@property (atomic, assign) BOOL stopRequested;
 @end
 
 @implementation LC2Runner
 
 + (instancetype)shared {
-    static LC2Runner *s;
+    static LC2Runner *s = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ s = [[LC2Runner alloc] init]; });
     return s;
 }
 
 - (instancetype)init {
-    if ((self = [super init])) {
-        _queue = dispatch_queue_create("com.lc2.runner", DISPATCH_QUEUE_SERIAL);
-        _state = LC2RunStateIdle;
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.lc2click.runner", DISPATCH_QUEUE_SERIAL);
+        _running = NO;
+        _stopRequested = NO;
     }
     return self;
 }
 
-- (void)startWithConfig:(LC2Config *)config {
-    if (self.state == LC2RunStateRunning) {
-        LC2Logf(@"已在运行中，忽略重复启动");
-        return;
-    }
-    LC2Config *snapshot = [config snapshot];
-    if (snapshot.actions.count == 0) {
-        [self emitState:LC2RunStateIdle status:@"没有可执行的动作"];
-        LC2Logf(@"启动失败：动作列表为空");
-        return;
-    }
+- (void)setRunningNotify:(BOOL)r {
+    self.running = r;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:LC2RunnerStateNotification
+                                                            object:nil
+                                                          userInfo:@{@"running": @(r)}];
+    });
+}
 
+- (void)start {
+    if (self.running) return;
     self.stopRequested = NO;
-    self.state = LC2RunStateRunning;
-    [self emitState:LC2RunStateRunning status:@"启动中…"];
-    LC2Logf(@"==== 开始执行：%lu 个动作，循环 %@ ====",
-            (unsigned long)snapshot.actions.count,
-            snapshot.loopInfinite ? @"无限" : [NSString stringWithFormat:@"%ld 遍", (long)snapshot.loopCount]);
+    [self setRunningNotify:YES];
+    LC2Logf(@"▶ 开始执行动作");
 
-    __weak typeof(self) weakSelf = self;
     dispatch_async(self.queue, ^{
-        [weakSelf runConfig:snapshot];
+        @autoreleasepool {
+            [self runLoopBody];
+        }
+        [self setRunningNotify:NO];
+        LC2Logf(self.stopRequested ? @"■ 已停止" : @"✔ 执行完成");
     });
 }
 
 - (void)stop {
-    if (self.state != LC2RunStateRunning) return;
     self.stopRequested = YES;
-    [self emitState:LC2RunStateStopping status:@"正在停止…"];
-    LC2Logf(@"用户请求停止");
 }
 
-#pragma mark - 主循环
+- (void)toggle {
+    if (self.running) [self stop];
+    else [self start];
+}
 
-- (void)runConfig:(LC2Config *)cfg {
-    @autoreleasepool {
-        NSInteger loops = cfg.loopInfinite ? NSIntegerMax : MAX(1, cfg.loopCount);
-        NSUInteger total = cfg.actions.count;
-
-        for (NSInteger iter = 0; iter < loops && !self.stopRequested; iter++) {
-            for (NSUInteger i = 0; i < total; i++) {
-                if (self.stopRequested) break;
-                LC2Action *action = cfg.actions[i];
-                if (!action.enabled) continue;
-
-                [self emitState:LC2RunStateRunning
-                         status:[NSString stringWithFormat:@"%lu/%lu · %@",
-                                 (unsigned long)(i + 1), (unsigned long)total,
-                                 action.name.length ? action.name : action.typeTitle]];
-
-                BOOL finished = [self executeAction:action index:i total:total];
-                if (!finished || self.stopRequested) break;
-
-                // 最后一遍的最后一个动作不再额外等待，让结束更跟手。
-                BOOL lastActionOverall = (iter == loops - 1) && (i == total - 1);
-                if (action.delayMs > 0 && !lastActionOverall) {
-                    if (![self sleepMs:action.delayMs]) break;
-                }
-            }
-        }
-
-        BOOL stopped = self.stopRequested;
-        self.state = LC2RunStateIdle;
-        self.stopRequested = NO;
-        [self emitState:LC2RunStateIdle status:stopped ? @"已停止" : @"执行完成"];
-        LC2Logf(@"==== %@ ====", stopped ? @"已停止" : @"全部执行完成");
+// 可被 stop 打断的延时
+- (void)sleepMs:(NSInteger)ms {
+    if (ms <= 0 || self.stopRequested) return;
+    NSInteger remaining = ms;
+    while (remaining > 0 && !self.stopRequested) {
+        NSInteger chunk = MIN(remaining, 40);
+        [NSThread sleepForTimeInterval:chunk / 1000.0];
+        remaining -= chunk;
     }
 }
 
-/// 返回 NO 表示被停止打断；YES 表示动作正常结束（含失败跳过）。
-- (BOOL)executeAction:(LC2Action *)a index:(NSUInteger)idx total:(NSUInteger)total {
-    switch (a.type) {
-        case LC2ActionTypeClick:
-            return [self runClick:a];
-        case LC2ActionTypeWait:
-            [self emitState:LC2RunStateRunning status:[NSString stringWithFormat:@"等待 %ld ms", (long)a.waitMs]];
-            return [self sleepMs:a.waitMs];
-        case LC2ActionTypeImage:
-            return [self runImage:a];
+- (LC2Config *)snapshotConfig {
+    __block LC2Config *cfg = nil;
+    if ([NSThread isMainThread]) {
+        cfg = [self copyConfig:LC2Store.shared.config];
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            cfg = [self copyConfig:LC2Store.shared.config];
+        });
     }
-    return YES;
+    return cfg;
 }
 
-- (BOOL)runClick:(LC2Action *)a {
-    if (!a.hasCoord) {
-        LC2Logf(@"点击动作未设置坐标，跳过（请在编辑页拾取坐标）");
-        return YES;
+- (LC2Config *)copyConfig:(LC2Config *)src {
+    LC2Config *c = [[LC2Config alloc] init];
+    c.loopMode = src.loopMode;
+    c.loopCount = MAX(1, src.loopCount);
+    c.defaultIntervalMs = MAX(0, src.defaultIntervalMs);
+    c.showHitMarker = src.showHitMarker;
+    c.actions = [NSMutableArray array];
+    for (LC2Action *a in src.actions) {
+        if ([a isKindOfClass:[LC2Action class]]) [c.actions addObject:[a copy]];
     }
-    CGPoint p = CGPointMake(a.x, a.y);
-    LC2Logf(@"点击 (%.0f, %.0f)，按住 %ldms", p.x, p.y, (long)a.holdMs);
-    [[LC2Touch shared] tapAt:p holdMs:a.holdMs];
-    return YES;
+    return c;
 }
 
-- (BOOL)runImage:(LC2Action *)a {
-    UIImage *tpl = [[LC2Store shared] templateImageForAction:a];
-    if (!tpl) {
-        LC2Logf(@"识图动作缺少模板图（%@），跳过", a.templateFile ?: @"未设置");
-        return YES;
-    }
-
-    NSInteger attempts = 0;
-    while (!self.stopRequested) {
-        attempts++;
-
-        __block UIImage *shot = nil;
-        if ([NSThread isMainThread]) {
-            shot = [LC2Screen capture];
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                shot = [LC2Screen capture];
-            });
-        }
-
-        if (!shot) {
-            if (![self sleepMs:a.retryIntervalMs]) return NO;
-            continue;
-        }
-
-        CGRect roi = a.hasROI ? CGRectMake(a.roiX, a.roiY, a.roiW, a.roiH) : CGRectZero;
-        LC2MatchResult *best = nil;
-        LC2MatchResult *hit = [LC2Matcher matchTemplate:tpl
-                                               inScreen:shot
-                                          normalizedROI:roi
-                                              threshold:a.threshold
-                                               lastBest:&best];
-        if (hit) {
-            if (self.onHitRects) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.onHitRects(@[[NSValue valueWithCGRect:hit.rect]]);
-                });
-            }
-            CGPoint tap = CGPointMake(hit.center.x + a.offsetX, hit.center.y + a.offsetY);
-            LC2Logf(@"识图命中 第%ld次 score=%.3f 中心(%.0f,%.0f) → 点击(%.0f,%.0f)",
-                    (long)attempts, hit.score, hit.center.x, hit.center.y, tap.x, tap.y);
-            [[LC2Touch shared] tapAt:tap holdMs:kLC2DefaultHoldMs];
-            return YES;
-        }
-
-        if (attempts == 1 || attempts % 10 == 0) {
-            LC2Logf(@"识图未命中（第%ld次，最高相似度 %.3f / 阈值 %.2f）",
-                    (long)attempts, best.score, a.threshold);
-        }
-
-        if (!a.retryInfinite && attempts >= a.retryMax) {
-            LC2Logf(@"识图失败：已达最大尝试 %ld 次，跳过该动作", (long)a.retryMax);
-            return YES;
-        }
-        if (![self sleepMs:a.retryIntervalMs]) return NO;
-    }
-    return NO;
-}
-
-#pragma mark - 可中断等待
-
-- (BOOL)sleepMs:(NSInteger)ms {
-    if (ms <= 0) return !self.stopRequested;
-    NSTimeInterval total = ms / 1000.0;
-    NSTimeInterval step = 0.02;  // 20ms 粒度，停止响应足够快
-    NSTimeInterval slept = 0;
-    while (!self.stopRequested && slept < total) {
-        NSTimeInterval chunk = MIN(step, total - slept);
-        [NSThread sleepForTimeInterval:chunk];
-        slept += chunk;
-    }
-    return !self.stopRequested;
-}
-
-- (void)emitState:(LC2RunState)state status:(NSString *)status {
-    self.state = state;
-    LC2RunnerStateBlock block = self.onState;
+- (void)postHitRects:(NSArray<NSValue *> *)rects {
+    if (!rects.count) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (block) block(state, status);
-        [NSNotificationCenter.defaultCenter
-            postNotificationName:LC2RunnerStateNotification
-                          object:nil
-                        userInfo:@{LC2RunnerStateKey: @(state),
-                                   LC2RunnerStatusKey: status ?: @""}];
+        [NSNotificationCenter.defaultCenter postNotificationName:LC2HitNotification
+                                                            object:nil
+                                                          userInfo:@{@"rects": rects}];
     });
+}
+
+- (void)runLoopBody {
+    LC2Config *cfg = [self snapshotConfig];
+    NSMutableArray<LC2Action *> *enabled = [NSMutableArray array];
+    for (LC2Action *a in cfg.actions) {
+        if (a.enabled) [enabled addObject:a];
+    }
+    if (enabled.count == 0) {
+        LC2Logf(@"没有已启用的动作，请先添加");
+        return;
+    }
+
+    NSInteger totalLoops = 1;
+    NSString *modeName = @"单次";
+    switch (cfg.loopMode) {
+        case LC2LoopModeCount:
+            totalLoops = MAX(1, cfg.loopCount);
+            modeName = [NSString stringWithFormat:@"循环 %ld 遍", (long)totalLoops];
+            break;
+        case LC2LoopModeInfinite:
+            totalLoops = NSIntegerMax;
+            modeName = @"无限循环";
+            break;
+        default:
+            totalLoops = 1;
+            break;
+    }
+    LC2Logf(@"模式：%@，启用动作 %lu 个，默认间隔 %ldms（引擎 %@）",
+            modeName, (unsigned long)enabled.count, (long)cfg.defaultIntervalMs,
+            [LC2Touch engineName:LC2Touch.savedEngine]);
+
+    NSInteger pass = 0;
+    while (!self.stopRequested && pass < totalLoops) {
+        pass++;
+        if (totalLoops > 1) LC2Logf(@"—— 第 %ld 轮 ——", (long)pass);
+        for (NSUInteger idx = 0; idx < enabled.count && !self.stopRequested; idx++) {
+            LC2Action *a = enabled[idx];
+            [self executeAction:a index:idx + 1];
+            if (self.stopRequested) break;
+            NSInteger delay = a.postDelayMs > 0 ? a.postDelayMs : cfg.defaultIntervalMs;
+            [self sleepMs:delay];
+        }
+        // 无限循环且所有动作都无间隔时，保底微小间隔防止忙等
+        if (cfg.loopMode == LC2LoopModeInfinite && cfg.defaultIntervalMs == 0) {
+            [self sleepMs:10];
+        }
+    }
+}
+
+- (void)executeAction:(LC2Action *)a index:(NSUInteger)index {
+    if (a.type == LC2ActionTypeTap) {
+        LC2Logf(@"#%lu 坐标点击 (%.0f, %.0f) 按住 %ldms",
+                (unsigned long)index, a.tapPoint.x, a.tapPoint.y, (long)a.holdMs);
+        [LC2Touch.shared tapAt:a.tapPoint holdMs:a.holdMs];
+        CGRect r = CGRectMake(a.tapPoint.x - 18, a.tapPoint.y - 18, 36, 36);
+        [self postHitRects:@[[NSValue valueWithCGRect:r]]];
+        return;
+    }
+
+    // 识图点击
+    UIImage *tpl = [[LC2Store shared] templateImageForName:a.templateName];
+    if (!tpl) {
+        LC2Logf(@"#%lu 识图跳过：模板不存在（%@）", (unsigned long)index, a.templateName ?: @"空");
+        return;
+    }
+
+    NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval timeoutSec = MAX(0.1, a.timeoutMs / 1000.0);
+    NSInteger attempt = 0;
+    NSInteger maxRetries = a.maxRetries; // 0=不限次数直到超时
+
+    while (!self.stopRequested) {
+        NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - start;
+        if (elapsed >= timeoutSec) {
+            LC2Logf(@"#%lu 识图超时（%ldms），未找到模板，跳过", (unsigned long)index, (long)a.timeoutMs);
+            return;
+        }
+        attempt++;
+        if (maxRetries > 0 && attempt > maxRetries) {
+            LC2Logf(@"#%lu 识图达到最大重试 %ld 次仍未命中，跳过", (unsigned long)index, (long)maxRetries);
+            return;
+        }
+
+        @autoreleasepool {
+            UIImage *screen = [LC2Screen capture];
+            CGSize sz = [LC2Screen pointSize];
+            LC2MatchResult *m = nil;
+            if (screen) {
+                m = [LC2Matcher matchInImage:screen
+                                   templImage:tpl
+                                    threshold:a.threshold
+                                  searchRect:a.searchRect
+                            screenPointSize:sz];
+            }
+            if (m && m.found) {
+                LC2Logf(@"#%lu 识图命中 (%.0f, %.0f) 相似度 %.1f%%（第 %ld 次）",
+                        (unsigned long)index, m.center.x, m.center.y, m.score * 100.0, (long)attempt);
+                [self postHitRects:@[[NSValue valueWithCGRect:m.rect]]];
+                [LC2Touch.shared tapAt:m.center holdMs:a.holdMs];
+                return;
+            }
+            if (attempt == 1 || attempt % 10 == 0) {
+                LC2Logf(@"#%lu 识图未命中（得分 %.2f / 阈值 %.2f）重试中…",
+                        (unsigned long)index, m ? m.score : 0, a.threshold);
+            }
+        }
+        [self sleepMs:MAX(50, a.retryIntervalMs)];
+    }
 }
 
 @end

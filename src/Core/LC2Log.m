@@ -3,63 +3,77 @@
 //
 
 #import "LC2Log.h"
-#import "LC2Types.h"
+#import <UIKit/UIKit.h>
 
-@interface LC2Log ()
-@property (nonatomic, strong) NSMutableArray<NSString *> *lines;
-@property (nonatomic, strong) NSLock *lock;
-@end
+static NSString *const LC2RunnerLogNotificationName = @"LC2RunnerLogNotification";
 
-@implementation LC2Log
+@implementation LC2Log {
+    NSMutableArray<NSString *> *_lines;
+    NSLock *_lock;
+}
 
 + (instancetype)shared {
-    static LC2Log *s;
+    static LC2Log *s = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ s = [[LC2Log alloc] init]; });
     return s;
 }
 
 - (instancetype)init {
-    if ((self = [super init])) {
-        _lines = [NSMutableArray arrayWithCapacity:kLC2MaxLogLines];
+    self = [super init];
+    if (self) {
+        _lines = [NSMutableArray array];
         _lock = [[NSLock alloc] init];
     }
     return self;
 }
 
-- (void)addLine:(NSString *)line {
+- (void)add:(NSString *)line {
     if (!line) return;
-    [self.lock lock];
-    NSDateFormatter *f = [[NSDateFormatter alloc] init];
-    f.dateFormat = @"HH:mm:ss.SSS";
-    NSString *full = [NSString stringWithFormat:@"[%@] %@", [f stringFromDate:[NSDate date]], line];
-    [self.lines addObject:full];
-    if ((NSInteger)self.lines.count > kLC2MaxLogLines) {
-        [self.lines removeObjectsInRange:NSMakeRange(0, self.lines.count - kLC2MaxLogLines)];
-    }
-    [self.lock unlock];
-    NSLog(@"[LC2] %@", line);
+    [_lock lock];
+    [_lines addObject:line];
+    while (_lines.count > 300) [_lines removeObjectAtIndex:0];
+    [_lock unlock];
+
+    // 广播日志给面板实时显示（与执行器通知同 key，兼容旧 UI 约定）。
+    [[NSNotificationCenter defaultCenter] postNotificationName:LC2RunnerLogNotificationName
+                                                        object:nil
+                                                      userInfo:@{@"text": line}];
 }
 
-- (NSArray<NSString *> *)allLines {
-    [self.lock lock];
-    NSArray *out = [self.lines copy];
-    [self.lock unlock];
-    return out;
+- (NSString *)allText {
+    [_lock lock];
+    NSString *s = [_lines componentsJoinedByString:@"\n"];
+    [_lock unlock];
+    return s;
 }
 
 - (void)clear {
-    [self.lock lock];
-    [self.lines removeAllObjects];
-    [self.lock unlock];
+    [_lock lock];
+    [_lines removeAllObjects];
+    [_lock unlock];
 }
 
 @end
 
-void LC2Logf(NSString *format, ...) {
+void LC2Logf(NSString *fmt, ...) {
+    if (!fmt) return;
     va_list args;
-    va_start(args, format);
-    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_start(args, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:args];
     va_end(args);
-    [[LC2Log shared] addLine:msg];
+
+    NSDateFormatter *df = nil;
+    static NSDateFormatter *sDf = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sDf = [[NSDateFormatter alloc] init];
+        sDf.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        sDf.dateFormat = @"HH:mm:ss.SSS";
+    });
+    df = sDf;
+
+    NSString *line = [NSString stringWithFormat:@"[%@] %@",
+                      [df stringFromDate:[NSDate date]], body ?: @""];
+    [[LC2Log shared] add:line];
 }
